@@ -833,6 +833,74 @@ comparison; it is a suggested experiment.)
 residual stream between layers is not passed through one. (b) "Mixed activations make the model smarter automatically": it
 is a variation to experiment with.
 
+### 3.3b The math of each activation, and which shapes it suits
+
+**The building-block idea.** Follow one number `x` into the MLP. Each hidden unit computes `f(w*x + b)`, and the output is a weighted sum of all the units:
+
+```
+output = v1*f(w1*x + b1) + v2*f(w2*x + b2) + ... + d
+```
+
+`w` squeezes or flips the curve of `f`, `b` slides it sideways, and `v` stretches it up or down. The network builds a shape by adding these copies together, so the shape of `f` decides which targets are easy to build. In the real model `x` is a list of numbers, but the idea is the same.
+
+**Values and slopes.** The slope matters because it is what carries the learning signal back.
+
+| Function | f(-2) | f(0) | f(2) | slope at -2 | slope at 0 | slope at 2 |
+|---|---:|---:|---:|---:|---:|---:|
+| gelu | -0.05 | 0 | 1.95 | -0.09 | 0.50 | 1.09 |
+| relu2 | 0 | 0 | 4 | 0 | 0 | 4 |
+| tanh | -0.96 | 0 | 0.96 | 0.07 | 1.00 | 0.07 |
+| silu | -0.24 | 0 | 1.76 | -0.09 | 0.50 | 1.09 |
+| linear | -2 | 0 | 2 | 1 | 1 | 1 |
+| sigmoid | 0.12 | 0.50 | 0.88 | 0.10 | 0.25 | 0.10 |
+
+**What each one is naturally good at**
+
+| Function | Shape | Natural fit | Weakness |
+|---|---|---|---|
+| gelu | smooth ramp with a small dip | general purpose; bends and corners that are slightly rounded | little signal for very negative inputs |
+| silu | much like gelu, with a wider dip | general purpose, smooth curves | much like gelu |
+| relu2 | flat, then a parabola | squares, curves that speed up | no signal at all for negative inputs; large values grow very fast |
+| tanh | S from -1 to 1 | on/off switches, S-bends, things with a positive and a negative side | almost no slope far from 0 |
+| sigmoid | S from 0 to 1 | gates ("how much, from none to all") | same flat ends, and its steepest slope is only 0.25 |
+| linear | straight line | copying or rescaling a value unchanged | can only ever make straight lines |
+
+**Some exact identities** show the building blocks at work:
+
+```
+relu2(x) + relu2(-x) = x^2          two units make a perfect parabola
+gelu(x)  - gelu(-x)  = x            two units make a perfect straight line
+silu(x)  - silu(-x)  = x            the same for silu
+sigmoid(x) = (tanh(x/2) + 1) / 2    sigmoid is a squeezed, shifted tanh
+tanh(x+1) - tanh(x-1)               a bump centred on 0
+```
+
+Because `v` and `d` can rescale and shift any output, the last-but-one line means tanh and sigmoid can build the same shapes. They differ in how easily training finds them.
+
+**Why linear alone cannot bend.** `v*(w*x + b) + d` multiplies out to `(v*w)*x + (v*b + d)`, which is a straight line again. Adding more linear units only adds more straight lines, and the sum is still straight.
+
+**A measured comparison.** I wrote a small separate test, `docs/activation_fit.py` (Python with NumPy, not your C program). One input, 8 hidden units, one output, 4,000 training steps, inputs from -2 to 2. The numbers are the mean squared error (lower is better), taking the middle result of 7 random starts.
+
+| Target shape | gelu | relu2 | tanh | silu | linear | sigmoid |
+|---|---:|---:|---:|---:|---:|---:|
+| straight line | <0.0001 | <0.0001 | <0.0001 | <0.0001 | <0.0001 | <0.0001 |
+| parabola x^2 | <0.0001 | <0.0001 | <0.0001 | <0.0001 | 1.47 | <0.0001 |
+| corner abs(x) | 0.0001 | 0.0006 | 0.0001 | 0.0002 | 0.34 | <0.0001 |
+| S-bend tanh(3x) | <0.0001 | 0.005 | <0.0001 | <0.0001 | 0.12 | <0.0001 |
+| wave sin(3x) | <0.0001 | 0.134 | <0.0001 | 0.0001 | 0.43 | <0.0001 |
+| sharp step | 0.005 | 0.019 | 0.0001 | 0.0064 | 0.063 | 0.001 |
+
+What this shows:
+
+- Every bending function can approximate most smooth shapes, so no activation is tied to one type of function.
+- Linear fails on everything except the line.
+- tanh did best on the sharp step, with sigmoid next.
+- relu2 had the most trouble with the wave and the step in this setup, even though it can build a parabola exactly.
+
+This is a one-number toy. It does not tell you which activation is best for language in your model. For that, train with and without `--mixed-act` and compare validation loss, then use `--analyze` to see which units the model relies on.
+
+**Try it.** Run `python3 docs/activation_fit.py`, then change the number of hidden units `H` from 8 to 2 and see which shapes become hard.
+
 ---
 
 ## 4. Saving and loading

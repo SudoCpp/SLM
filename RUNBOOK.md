@@ -1,8 +1,19 @@
 # RUNBOOK: train the farm child, age 5 then age 6 (copy and paste)
 
 Everything here is local CPU training (no Anthropic tokens). Commands are run from the project folder
-`/home/btryba/Desktop/SML`. `HOWTO.md` explains every flag; `GUIDE.md` explains why the code works.
-This page is the short "do it again without help" version, with the reasons for each flag.
+`/home/sudocpp/Desktop/SLM`. `HOWTO.md` explains every flag; `GUIDE.md` explains why the code works.
+This page is the "do it again without help" version, with the reasons for each flag.
+
+| I want to ... | Go to |
+|---|---|
+| build it and practise safely | Part 0 |
+| repeat the age-5 run | Parts 1 and 2 |
+| use facts | Part 3 |
+| train age 6 | Part 4 |
+| recover a stopped run | Part 5 |
+| see more command examples | Part 6 |
+| use the text interface | Part 7 |
+| fix a problem | Part 8 |
 
 Status of what is described here (as of 2026-12-21): the age-5 run (Part 2) is the run that was actually done.
 The age-6 command (Part 4) is the one I recommend next; it has NOT been run on the 10-layer model yet, so
@@ -10,10 +21,53 @@ its results are unmeasured.
 
 ---------------------------------------------------------------------------------------------------
 
+## Part 0. First-time setup and a 5-minute practice run
+
+Use this part to learn the program without touching your real models. Everything it writes goes to `/tmp/practice`.
+
+### Build
+```bash
+cd /home/sudocpp/Desktop/SLM
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release              # add -DUSE_DB=ON for facts (needs libsqlite3-dev, libzstd-dev)
+cmake --build build
+bin/stacked_gpt --selftest                                  # must end with: SELFTEST PASSED
+```
+`scripts/build.sh` does a build, fails on warnings and runs the self-test. `scripts/smoke.sh` is a quick end-to-end check.
+Do not build while a long job is running from `bin/`.
+
+### Practice run
+```bash
+mkdir -p /tmp/practice
+head -c 300000 data/child_farm.txt > /tmp/practice/farm_small.txt     # first 300 KB only, so it is fast
+
+bin/stacked_gpt --data /tmp/practice/farm_small.txt --answer-only \
+  --embd 32 --heads 2 --seq 64 --vocab 300 --batch 4 \
+  --stages 2,4 --steps 100,100 --init copy --save /tmp/practice/tiny.bin
+
+bin/stacked_gpt --load /tmp/practice/tiny.bin --talk        # Ctrl-D quits
+```
+Expect the loss to fall from about 5.7 to somewhere under 4, and the replies to be gibberish. That is normal for 200 steps.
+
+### Reading one log line
+```
+[d2] step 51/100 sched 50.0% lr 1.65e-03 loss 4.0810 (conf 1.7%, acc 9.5%)  val 4.1101 (conf 1.6%)  gnorm 0.88 (max 2.54, clipped 28%)
+```
+| Part | Meaning |
+|---|---|
+| `d2` | 2 layers active |
+| `sched 50.0%` | halfway along the learning-rate curve (use this for `--start-frac 0.5`) |
+| `loss` | error on the training batch; lower is better |
+| `conf` | `100 x exp(-loss)`: average probability given to the right token |
+| `acc` | how often the top guess was right |
+| `val` | the same error on held-out text; the number to trust |
+| `gnorm` | size of the gradient before clipping |
+
+---------------------------------------------------------------------------------------------------
+
 ## Part 1. Before any long run (2 minutes)
 
 ```bash
-cd /home/btryba/Desktop/SML
+cd /home/sudocpp/Desktop/SLM
 grep CMAKE_BUILD_TYPE build/CMakeCache.txt          # must say Release (Debug is ~7x slower)
 cmake -S . -B /tmp/build_chk -DCMAKE_BUILD_TYPE=Release -DUSE_DB=ON && make -C /tmp/build_chk -j8
 bin/stacked_gpt_selftest --selftest                 # must end with: SELFTEST PASSED
@@ -97,7 +151,7 @@ The SQLite file is NOT inside the model file. They are separate on purpose.
   Suggested: `~/Desktop/child_facts.db` next to the model.
 
 ```bash
-bin/stacked_gpt --db ~/Desktop/child_facts.db --fact name Casey --fact age six --facts-list
+bin/stacked_gpt --db ~/Desktop/child_facts.db --fact name=Casey --fact age=six --facts-list
 bin/stacked_gpt --db ~/Desktop/child_facts.db --load ~/Desktop/child_model_10L.bin --talk --facts
 ```
 Important: a model only uses the Facts line if it was TRAINED to copy from it (`data/facts_dialog.txt`). The
@@ -147,7 +201,7 @@ to change. Expect:
 
 What to do about it: first run it as written and read `tools/retention_test.py` (the `age5` group shows which old answers
 survived). If the age answers refuse to change, either lower the spring (`--distill 0.1`), or, the better design, stop
-teaching identity by training at all and put them in the facts table (`--fact age six`), training a model that copies the
+teaching identity by training at all and put them in the facts table (`--fact age=six`), training a model that copies the
 Facts line. Which of `distill 0.1 / 0.5 / replay only / LoRA` is best on the real child model is NOT measured yet.
 
 ### Note about the job that is already queued
@@ -163,7 +217,182 @@ both will be about twice as slow; cancel one.
 * Machine rebooted / run crashed: the last `--checkpoint` file is at the `--save` path. Continue with
   `--load FILE --start-frac X/100` (X = the `sched %` at the last log line before the crash) so the learning rate does not
   jump back to the top. Use `--hours` for the remaining time.
+  Example for the age-5 run stopped at `sched 49.3%`, with about one hour left:
+  ```bash
+  /tmp/stacked_gpt_run10 --load ~/Desktop/child_model_10L.bin \
+    --curriculum data/age5_tier1.txt,data/age5_tier2.txt,data/age5_tier3.txt --answer-only \
+    --stages 10 --steps 1 --hours 1 --start-frac 0.493 --checkpoint 1000 --save ~/Desktop/child_model_10L.bin
+  ```
+  `/tmp` may be emptied by a reboot. If the copy is gone, run `cp bin/stacked_gpt /tmp/stacked_gpt_run10` again.
 * Run stopped by you: a command-line run does not save on Ctrl-C (only the TUI does). Use the last checkpoint.
 * Model got worse after a stage: restore the backup file and retry with a lower `--lr` or a higher `--distill`.
 * Next ages: same pattern. Age 7: `--load` the age-6 model, `--curriculum` on tiers made from `data/child_train_age7.txt`
   (`python3 tools/make_curriculum.py data/child_train_age7.txt 3 data/age7_tier`), `--lr 1e-3` or lower, `--distill 0.5`.
+
+---------------------------------------------------------------------------------------------------
+
+## Part 6. More examples
+
+These practice on `/tmp/practice/tiny.bin` from Part 0, or on copies, so your child models are not changed.
+
+### 6.1 Talk and complete
+```bash
+# conversation: your line becomes "User: ...", the model answers as "Assistant:", earlier turns are remembered
+bin/stacked_gpt --load ~/Desktop/child_model_10L.bin --talk --temp 0.5 --len 120
+
+# continuation: each line is a fresh start, no memory
+bin/stacked_gpt --load ~/Desktop/child_model_10L.bin --complete --temp 0.5 --len 40
+
+# ask several questions without typing (they are turns of ONE conversation)
+printf 'What is your name?\nWhat does a cow say?\n' | bin/stacked_gpt --load ~/Desktop/child_model_10L.bin --talk --temp 0.3
+```
+| `--temp` | Behaviour |
+|---|---|
+| 0.2 to 0.5 | steady, repeats itself more |
+| 0.8 (default) | balanced |
+| above 1 | varied, more mistakes |
+
+### 6.2 Grow a model in stages
+```bash
+bin/stacked_gpt --data data/child_farm.txt --answer-only \
+  --embd 128 --heads 4 --seq 256 --vocab 1024 --batch 8 \
+  --stages 2,4,6 --steps 300,300,600 --init copy --save models/child_small.bin
+```
+`--stages` and `--steps` need the same number of entries. `--init copy` copies trained layers into new ones; without it new
+layers start by doing nothing. Add `--freeze-layers` to train only the new layers while growing.
+
+### 6.3 A short timed run on one file
+```bash
+bin/stacked_gpt --data data/child_farm.txt --answer-only --embd 128 --heads 4 --seq 256 --vocab 1024 --batch 8 \
+  --stages 6 --steps 1 --hours 0.25 --checkpoint 500 --save /tmp/practice/quarter_hour.bin
+```
+
+### 6.4 Continue a saved model
+```bash
+bin/stacked_gpt --load /tmp/practice/tiny.bin --data /tmp/practice/farm_small.txt --answer-only \
+  --stages 4 --steps 200 --lr 1e-3 --save /tmp/practice/tiny_more.bin
+```
+`--load` alone only loads. To train, give `--stages` and `--steps` as well. The shape flags are read from the file.
+
+### 6.5 Train on your own text
+```bash
+bin/stacked_gpt --convert "/path/to/my/docs" /tmp/practice/txt --combine /tmp/practice/mine.txt
+bin/stacked_gpt --data /tmp/practice/mine.txt --embd 64 --heads 4 --seq 128 --vocab 512 \
+  --stages 4 --steps 600 --save /tmp/practice/mine.bin
+bin/stacked_gpt --load /tmp/practice/mine.bin --complete
+```
+The folder may hold `.doc .rtf .htm .txt .cha` files. Leave out `--answer-only` for text that is not `User:` / `Assistant:` dialogue.
+
+### 6.6 LoRA: add to a model without changing its weights
+```bash
+bin/stacked_gpt --load ~/Desktop/child_model_10L.bin --data data/child_train_age6.txt --answer-only \
+  --stages 10 --steps 1500 --lr 1e-3 --lora-r 8 \
+  --lora-save /tmp/practice/age6.lora --save /tmp/practice/child_age6_lora.bin
+```
+`.lora` is the small add-on alone. The `--save` file is the model with the add-on merged in.
+
+### 6.7 Self-distillation without a curriculum
+```bash
+bin/stacked_gpt --load ~/Desktop/child_model_10L.bin --data data/child_train_age6.txt --answer-only \
+  --stages 10 --steps 1500 --lr 1e-3 --distill 0.5 --save /tmp/practice/child_age6_distill.bin
+```
+
+### 6.8 Make your own curriculum
+```bash
+python3 tools/make_curriculum.py /tmp/practice/farm_small.txt 3 /tmp/practice/tier
+bin/stacked_gpt --curriculum /tmp/practice/tier1.txt,/tmp/practice/tier2.txt,/tmp/practice/tier3.txt --answer-only \
+  --embd 32 --heads 2 --seq 64 --vocab 300 --batch 4 --stages 2 --steps 120
+```
+With the default ramp of 0.6 the tiers open at 0%, 20% and 40% of the run, and the newest open tier is picked twice as often.
+
+### 6.9 Facts (needs `-DUSE_DB=ON`)
+```bash
+python3 tools/gen_fact_dialog.py 3000 /tmp/practice/facts_dialog.txt 1          # training data with a Facts: line
+bin/stacked_gpt --db /tmp/practice/f.db --fact name=Casey --fact age=six --fact teacher='Mr. Davis' --facts-list
+bin/stacked_gpt --db /tmp/practice/f.db --facts-show "How old are you?"         # preview what the question pulls in
+```
+Train on that data mixed with your other dialogue, then use `--talk --facts --db ...`.
+
+### 6.10 Compare models
+```bash
+python3 tools/retention_test.py start.bin plain.bin lora.bin distill.bin        # one column per model
+python3 tools/retention_test.py start.bin lora.bin --verbose                    # show the answers
+```
+(Replace the names with your own files.)
+
+### 6.11 Other options
+| Goal | Flag |
+|---|---|
+| try the Muon optimizer | `--optim muon` |
+| full attention instead of sparse | `--dense` (new models only) |
+| six mixed activations | `--mixed-act` (new models only) |
+| bigger effective batch | `--batch 8 --accum 4` |
+| see which hidden units matter | `bin/stacked_gpt --load M.bin --data FILE --analyze` |
+
+---------------------------------------------------------------------------------------------------
+
+## Part 7. The text interface (TUI)
+
+```bash
+bin/stacked_gpt --tui
+```
+Lines starting with `/` are commands. Other lines go to the current mode (talk, complete or train).
+
+### 7.1 Create, train, talk, save
+```
+/new layers=2 embd=32 heads=2 seq=64 vocab=300
+/set answeronly 1
+/set steps 200
+/train /tmp/practice/farm_small.txt
+/talk
+What does a cow say?
+/save /tmp/practice/tui.bin
+/quit
+```
+
+### 7.2 Correct an answer while talking
+```
+/load /tmp/practice/tiny.bin
+/replay /tmp/practice/farm_small.txt
+/talk
+What is your cat called?
+/teach My cat is called Pip.
+/reset
+What is your cat called?
+/save /tmp/practice/taught.bin
+```
+`/replay` mixes in the original text while teaching, to reduce forgetting. Nothing is kept until you `/save`.
+
+### 7.3 LoRA in the TUI
+```
+/load /tmp/practice/tiny.bin
+/lora 4
+/set steps 40
+/train /tmp/practice/farm_small.txt
+/lora save /tmp/practice/tui.lora
+/lora off
+/lora load /tmp/practice/tui.lora
+```
+`/lora off` restores the original weights. `/lora merge` makes the change permanent.
+
+### Common commands
+`/help`, `/status`, `/load F`, `/save F`, `/new`, `/train F [hours]`, `/talk`, `/complete`, `/reset`, `/teach`, `/replay F`,
+`/set NAME VALUE`, `/distill L`, `/curriculum F1 F2 F3`, `/fact`, `/lora`, `/grow N [copy]`, `/quit`.
+
+---------------------------------------------------------------------------------------------------
+
+## Part 8. Troubleshooting
+
+| What you see | Likely cause and fix |
+|---|---|
+| `unknown or incomplete argument` | a mistyped flag, or a flag with no value |
+| training is very slow | a Debug build; rebuild with `-DCMAKE_BUILD_TYPE=Release` |
+| "no database support" | rebuild with `-DUSE_DB=ON` |
+| training text too short | you need at least `seq + 2` tokens: add text or lower `--seq` |
+| `cannot load` | wrong path, or an unreadable file |
+| `embd`/`heads` rejected | `embd` must divide by `heads`, and `embd/heads` must be even |
+| loss falls but `val` rises | memorizing: add varied data or train less |
+| gibberish replies | not enough training, data or size; check that `val` fell |
+| does not act like a chat partner | train on `User:` / `Assistant:` text, or use `--complete` |
+| loss jumps after resuming | add `--start-frac` |
+| old answers lost after new training | go back to the backup; mix in old data, lower `--lr`, try `--distill` or `--lora-r` |
