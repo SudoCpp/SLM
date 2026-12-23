@@ -32,6 +32,7 @@
  * is fused per (batch, position, head): scores -> softmax -> weighted sum of v, over the sparse key list.
  */
 #include "sgpt.h"
+#include "blas_helpers.h"   /* optional CBLAS path, built only with -DHAVE_BLAS */
 
 /* ------------------------------------------------------------------ kernels (forward) */
 /* Token embedding lookup: out[b,t,:] = wte[tok[b,t], :].  out is (B,T,C), wte is (V,C). */
@@ -91,6 +92,19 @@ void layernorm_forward(real *out, real *mean, real *rstd, const real *inp, const
  * dot product of an input row with a weight row, both contiguous in memory, so it vectorizes. */
 void matmul_forward(real *out, const real *inp, const real *W, const real *bias, int N, int Ci, int Co)
 {
+#ifdef HAVE_BLAS
+    sgpt_gemm(CblasNoTrans, CblasTrans, N, Co, Ci,
+              (real)1.0, inp, Ci, W, Ci, (real)0.0, out, Co);
+    if (bias)
+    {
+        #pragma omp parallel for if((size_t)N * Co > 65536)
+        for (int n = 0; n < N; n++)
+        {
+            real *o = out + (size_t)n * Co;
+            for (int j = 0; j < Co; j++) o[j] += bias[j];
+        }
+    }
+#else
     #pragma omp parallel for
     for (int n = 0; n < N; n++)
     {
@@ -103,6 +117,7 @@ void matmul_forward(real *out, const real *inp, const real *W, const real *bias,
             o[j] = s;
         }
     }
+#endif
 }
 /* Sparse causal attention. qkv is (B,T,3C) AFTER RoPE on q and k; out is (B,T,C) (heads concatenated).
  * att holds, for every (b, head, t), the softmax weights of that query's

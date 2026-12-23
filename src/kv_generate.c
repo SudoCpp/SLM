@@ -51,12 +51,13 @@
  * SAMPLING
  * logits -> divide by temperature -> softmax -> draw from that distribution.
  * temp < 1 sharpens it (safer, more repetitive), temp > 1 flattens it (wilder).
- * NOTE: temp == 0 is NOT special-cased in generate() (no argmax): it would divide by 0.
- * Use a small positive temperature for near-greedy output.
+ * temp <= 0 means greedy: always take the highest logit (no random draw, and no division by 0).
+ * If the scores are not finite (training diverged) generation stops with a message.
  *
  * Also in this file: a streaming UTF-8 output filter and the interactive chat loop.
  */
 #include "sgpt.h"
+#include "blas_helpers.h"   /* optional CBLAS path, built only with -DHAVE_BLAS */
 
 /* ------------------------------------------------------------------ KV cache + one-position decoding */
 /* Layer norm of a single row (same arithmetic as layernorm_forward, so the cache path matches
@@ -75,6 +76,17 @@ static void ln_row(real *out, const real *x, const real *w, const real *b, int C
  * `if` skips threading for small products where thread startup would cost more than it saves. */
 static void matvec(real *o, const real *x, const real *W, const real *bias, int Ci, int Co)
 {
+#ifdef HAVE_BLAS
+    if (bias)
+    {
+        for (int j = 0; j < Co; j++) o[j] = bias[j];
+        sgpt_gemv(CblasNoTrans, Co, Ci, (real)1.0, W, Ci, x, 1, (real)1.0, o, 1);
+    }
+    else
+    {
+        sgpt_gemv(CblasNoTrans, Co, Ci, (real)1.0, W, Ci, x, 1, (real)0.0, o, 1);
+    }
+#else
     #pragma omp parallel for if((size_t)Ci * Co > 65536)
     for (int j = 0; j < Co; j++)
     {
@@ -83,6 +95,7 @@ static void matvec(real *o, const real *x, const real *W, const real *bias, int 
         for (int i = 0; i < Ci; i++) s += x[i] * w[i];
         o[j] = s;
     }
+#endif
 }
 
 /* Allocate an empty cache (n = 0) plus the per-step scratch buffers, sized from the model config. */
@@ -244,7 +257,7 @@ static void sink_put(Sink *s, const unsigned char *p, size_t n)
     }
 }
 
-/* Continue `prompt` by up to n_tokens tokens. temp < 1 = safer, > 1 = wilder (must be > 0, see header).
+/* Continue `prompt` by up to n_tokens tokens. temp < 1 = safer, > 1 = wilder, <= 0 = greedy.
  * echo = print the prompt first. Output is streamed token by token.
  *
  * stops = NULL, or a NULL-terminated list of strings (each at most 64 bytes). Generation ends as soon as the
@@ -273,20 +286,33 @@ char *generate_ex(Model *M, const char *prompt, int n_tokens, double temp, int e
     for (int i = np > T ? np - T : 0; i < np; i++) kv_push(M, &kc, pt[i], i == np - 1);
     for (int k = 0; k < n_tokens && !finished; k++)
     {
-        /* softmax with temperature: exp((logit - max)/temp); subtracting the max avoids overflow and does not change the result */
-        const real *x = kc.logits; real mx = x[0], sum = 0;
-        for (int i = 1; i < nvalid; i++) if (x[i] > mx) mx = x[i];       /* ids without a string are never picked */
-        for (int i = 0; i < nvalid; i++)
-        {
-            pr[i] = exp((x[i] - mx) / (real)temp); sum += pr[i];
+        const real *x = kc.logits; int pick = 0;
+        if (temp <= 0.0)
+        {   /* greedy: the single most likely token */
+            for (int i = 1; i < nvalid; i++) if (x[i] > x[pick]) pick = i;
         }
-        /* inverse-CDF sampling: draw u in [0,sum) and take the first id whose running total reaches it */
-        double u = rnd_uniform() * sum, acc = 0; int pick = nvalid - 1;
-        for (int i = 0; i < nvalid; i++)
+        else
         {
-            acc += pr[i]; if (acc >= u)
+            /* softmax with temperature: exp((logit - max)/temp); subtracting the max avoids overflow and does not change the result */
+            real mx = x[0], sum = 0;
+            for (int i = 1; i < nvalid; i++) if (x[i] > mx) mx = x[i];       /* ids without a string are never picked */
+            for (int i = 0; i < nvalid; i++)
             {
-                pick = i; break;
+                pr[i] = exp((x[i] - mx) / (real)temp); sum += pr[i];
+            }
+            /* inverse-CDF sampling: draw u in [0,sum) and take the first id whose running total reaches it */
+            if (!isfinite((double)sum))
+            {
+                fprintf(stderr, "\ngeneration stopped: the model produced non-finite scores (did training diverge?)\n");
+                break;
+            }
+            double u = rnd_uniform() * sum, acc = 0; pick = nvalid - 1;
+            for (int i = 0; i < nvalid; i++)
+            {
+                acc += pr[i]; if (acc >= u)
+                {
+                    pick = i; break;
+                }
             }
         }
         /* a token is a byte string: add it to the pending text, then decide how much of that is safe to show */

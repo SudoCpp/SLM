@@ -49,6 +49,7 @@ unsigned char *model_to_buf(const Model *M, size_t *len)
 {
     size_t pb = M->n * sizeof(real), hb = model_hdr_bytes(M);
     unsigned char *b = malloc(hb + pb);
+    if (!b) return NULL;
     int h[NHDR] = { M->c.V, M->c.T, M->c.C, M->c.NH, M->c.L, (int)sizeof(real), M->mixed | M->optim << 1,
                     M->c.win, M->c.stride, M->c.sink, M->tok.nm };
     memcpy(b, "SGPT3\0\0\0", 8); memcpy(b + 8, h, sizeof h);

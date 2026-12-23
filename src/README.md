@@ -7,6 +7,7 @@ Read in this order (each file only depends on the ones above it, plus `sgpt.h`):
 | sgpt.h | shared types (Config, Model, Acts, KVCache...) and prototypes |
 | rng.c | random numbers, hash |
 | tokenizer.c | byte-level BPE: train merges, encode |
+| blas_helpers.h | optional CBLAS calls, used only when built with `-DHAVE_BLAS` |
 | model.c | parameter layout, initialization (identity init) |
 | sparse_attention.c | which keys each query may attend to |
 | activations.c | the 6 per-unit activation functions + derivatives |

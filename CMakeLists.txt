@@ -14,6 +14,9 @@ endif()
 
 option(USE_NATIVE "Optimize for this CPU (-march=native). Turn OFF for a portable binary." ON)
 option(USE_DB "Text database support (SQLite + zstd). Needs libsqlite3-dev and libzstd-dev." OFF)
+option(USE_BLAS "Matrix multiplies through CBLAS (e.g. libopenblas-dev). Time it both ways: a basic BLAS can be slower." OFF)
+option(USE_FLOAT32 "Build stacked_gpt with 32-bit floats. Model files made with 64-bit will NOT load, and vice versa." OFF)
+set(MAX_LAYERS 256 CACHE STRING "Largest number of transformer layers the program accepts")
 
 include(CheckCCompilerFlag)
 find_package(OpenMP)
@@ -32,15 +35,25 @@ if(USE_DB)
     message(WARNING "USE_DB=ON but SQLite3 or zstd was not found: building without database support.")
   endif()
 endif()
-# option(USE_NATIVE "Optimize for this CPU (-march=native). Turn OFF for a portable binary." ON) -- Keep -march=native for native optimizations
+# BLAS is OFF by default. It needs both the library and the cblas.h header.
+set(BLAS_ENABLED OFF)
+if(USE_BLAS)
+  find_package(BLAS)
+  find_path(CBLAS_INCLUDE_DIR cblas.h PATH_SUFFIXES openblas)
+  if(BLAS_FOUND AND CBLAS_INCLUDE_DIR)
+    set(BLAS_ENABLED ON)
+  else()
+    message(WARNING "USE_BLAS=ON but a BLAS library or cblas.h was not found: building without BLAS.")
+  endif()
+endif()
 
 if(NOT OpenMP_C_FOUND)
   message(WARNING "OpenMP not found: it will build, but train on a single core.")
 endif()
 
 # Apply the same settings to every target.
-# Force FP32 training for stacked_gpt (no USE_DOUBLE, real = float by default)
-# For self-test: USE_DOUBLE enables double precision for gradient verification
+# Precision: real = double unless USE_FLOAT32 is defined (see src/sgpt.h). The self-test is always double, so that
+# the gradient checks are tight.
 
 function(setup_target tgt with_db)
   target_compile_options(${tgt} PRIVATE -Wall -Wextra)
@@ -58,6 +71,12 @@ function(setup_target tgt with_db)
   if(MATH_LIB)
     target_link_libraries(${tgt} PRIVATE ${MATH_LIB})
   endif()
+  target_compile_definitions(${tgt} PRIVATE MAXL=${MAX_LAYERS})
+  if(BLAS_ENABLED)
+    target_compile_definitions(${tgt} PRIVATE HAVE_BLAS)
+    target_include_directories(${tgt} PRIVATE ${CBLAS_INCLUDE_DIR})
+    target_link_libraries(${tgt} PRIVATE ${BLAS_LIBRARIES})
+  endif()
   if(with_db AND DB_ENABLED)
     target_compile_definitions(${tgt} PRIVATE HAVE_DB)
     target_include_directories(${tgt} PRIVATE ${ZSTD_INCLUDE_DIR})
@@ -72,8 +91,11 @@ set(SGPT_SOURCES
   src/optimizer.c src/lora.c src/distill.c src/facts.c src/stacking.c src/data.c src/model_io.c src/database.c src/save_load.c
   src/kv_generate.c src/doc2txt.c src/childes.c src/train.c src/analyze.c src/selftest.c src/tui.c src/main.c)
 
-# Main program (float precision).
+# Main program (64-bit unless -DUSE_FLOAT32=ON).
 add_executable(stacked_gpt ${SGPT_SOURCES})
+if(USE_FLOAT32)
+  target_compile_definitions(stacked_gpt PRIVATE USE_FLOAT32)
+endif()
 setup_target(stacked_gpt ON)
 
 # Self-test build (double precision, so gradient checks are tight). No database needed.

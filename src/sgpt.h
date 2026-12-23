@@ -38,7 +38,9 @@ typedef float real;
 typedef double real;
 # endif
 
-#define MAXL 64
+#ifndef MAXL          /* most layers a model can have; CMake sets it with -DMAX_LAYERS=N */
+#define MAXL 256
+#endif
 #define MAXT 4096
 #define MAXV 65536
 #define NACT 6        /* number of per-unit activation types */
@@ -172,7 +174,7 @@ typedef struct
     real *enc, *last, *lnf, *lnfm, *lnfr, *logits, *probs;
     real *dres, *dlnf, *dfchg, *dfch, *dln2, *datty, *dqkv, *dln1;
     LayerActs scratch, own[MAXL], *la[MAXL];
-    void *blocks[4096]; int nb;
+    void *blocks[16 * MAXL + 64]; int nb;   /* 15 allocations per layer plus the network-level ones */
     /* self-distillation (distill.c): when tq is set, backward() also pulls the student's probabilities toward the teacher's
      * tq [B*T][V] with weight lam, on rows >= lam_row0 (the rows below are a "lesson" that must be allowed to differ). */
     const real *tq; real lam; int lam_row0;
@@ -214,6 +216,8 @@ typedef struct
                           * going back to the full rate: the log prints "sched X%", use start_frac = X/100. */
     double distill;      /* > 0: self-distillation weight lambda (distill.c): stay close to the model as it was when training began (0 = off) */
     double curr_ramp;    /* curriculum (data.c): fraction of the run over which the tiers are introduced, 0 = default 0.6 */
+    int opt_state;       /* --opt-state: write "<model>.opt" (AdamW averages) with every checkpoint and at the end of a run */
+    const char *opt_load;/* model file whose .opt to restore at the start of the first run (NULL = none) */
 } TrainOpts;
 extern TrainOpts topt;
 
@@ -371,6 +375,7 @@ int lora_selftest(void);
 int lora_load(Model *M, const char *path, char *err, size_t errn);
 
 /* save_load.c */
+int write_file_atomic(const char *path, const unsigned char *b, size_t len);
 void save_model(const Model *M, const char *path);
 void load_model(Model *M, const char *path);
 void model_resize(Model *M, int newL);

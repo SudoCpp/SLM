@@ -228,6 +228,7 @@ static void tui_teach(Tui *t, char *args)
     }
     double l0 = 0, l1 = 0;
     int n = teach_pair(&t->M, q, a, TEACH_STEPS, t->lr * 0.3, &l0, &l1);
+    if (n < 0) { free(q); free(a); return; }                      /* nothing was trained: keep the history as it was */
     t->dirty = 1;
     printf("learned: loss %.3f -> %.3f in %d steps. Ask again to check; /save keeps it.\n", l0, l1, n);
     size_t need = keep + strlen(q) + strlen(a) + 32; char *nh = malloc(need);

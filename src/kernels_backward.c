@@ -35,6 +35,7 @@
  * ACTIVATION: dinp = f'(pre-activation) * dout, elementwise (see activations.c).
  */
 #include "sgpt.h"
+#include "blas_helpers.h"   /* optional CBLAS path, built only with -DHAVE_BLAS */
 
 /* ------------------------------------------------------------------ kernels (backward) */
 /* Embedding backward: scatter-add each position's gradient into the row of the token it came from.
@@ -72,6 +73,24 @@ void layernorm_backward(real *dinp, real *dw, real *db, const real *dout, const 
 void matmul_backward(real *dinp, real *dW, real *dB, const real *dout, const real *inp, const real *W,
                             int N, int Ci, int Co)
                             {
+#ifdef HAVE_BLAS
+    if (dinp)
+        sgpt_gemm(CblasNoTrans, CblasNoTrans, N, Ci, Co,
+                  (real)1.0, dout, Co, W, Ci, (real)1.0, dinp, Ci);
+    if (dW)
+        sgpt_gemm(CblasTrans, CblasNoTrans, Co, Ci, N,
+                  (real)1.0, dout, Co, inp, Ci, (real)1.0, dW, Ci);
+    if (dB)
+    {
+        #pragma omp parallel for if((size_t)N * Co > 65536)
+        for (int j = 0; j < Co; j++)
+        {
+            double sum = 0.0;
+            for (int n = 0; n < N; n++) sum += (double)dout[(size_t)n * Co + j];
+            dB[j] += (real)sum;
+        }
+    }
+#else
     if (dinp)
     {                                   /* dinp = dout . W; parallel over rows n (no write conflicts) */
         #pragma omp parallel for
@@ -103,6 +122,7 @@ void matmul_backward(real *dinp, real *dW, real *dB, const real *dout, const rea
             if (dB) dB[j] += db;
         }
     }
+#endif
 }
 /* Gradient w.r.t. the (already rotated) q, k and v, accumulated into dqkv (B,T,3C).
  * The caller undoes the rotation on dq, dk. Needs the saved qkv and att (softmax weights).

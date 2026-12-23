@@ -52,11 +52,15 @@
 
 /* ------------------------------------------------------------------ main */
 /* Parse "2,4,8" into out[] and return how many numbers there were (a very simple strtok split). */
-static int parse_list(const char *s, int *out)
+static int parse_list(const char *s, int *out)       /* out has room for MAXL entries */
 {
-    int n = 0; char buf[256]; strncpy(buf, s, 255); buf[255] = 0;
-    for (char *t = strtok(buf, ","); t; t = strtok(NULL, ",")) out[n++] = atoi(t);
-    return n;
+    int n = 0; size_t len = strlen(s) + 1; char *buf = malloc(len); memcpy(buf, s, len);
+    for (char *t = strtok(buf, ","); t; t = strtok(NULL, ","))
+    {
+        if (n >= MAXL) { fprintf(stderr, "too many entries in a list (at most %d)\n", MAXL); exit(1); }
+        out[n++] = atoi(t);
+    }
+    free(buf); return n;
 }
 
 /* ------------------------------------------------------------------ helpers used by main() */
@@ -170,6 +174,7 @@ int main(int argc, char **argv)
         else if (more && !strcmp(k, "--script")) script = argv[++i];
         else if (more && !strcmp(k, "--layer-decay")) topt.layer_decay = atof(argv[++i]);
         else if (more && !strcmp(k, "--checkpoint")) topt.ckpt_every = atoi(argv[++i]);
+        else if (!strcmp(k, "--opt-state")) topt.opt_state = 1;
         else if (more && !strcmp(k, "--start-frac")) topt.start_frac = atof(argv[++i]);
         else if (more && !strcmp(k, "--hours")) topt.seconds = atof(argv[++i]) * 3600.0;   /* timed run: ignores --steps; use ONE stage */
         else if (more && !strcmp(k, "--val-frac")) topt.val_frac = atof(argv[++i]);
@@ -263,6 +268,7 @@ int main(int argc, char **argv)
     Model M; int stages[MAXL], steps[MAXL], ns = 0, prev = 0, do_train = 1;
     if (loadfile)
     {
+        topt.opt_load = loadfile;
         load_model(&M, loadfile); prev = M.c.L; T = M.c.T;
         if (optim_s) M.optim = !strcasecmp(optim_s, "muon");
         printf("loaded %s: %d layers, width %d, context %d, vocab %d\n", loadfile, M.c.L, M.c.C, M.c.T, M.c.V);

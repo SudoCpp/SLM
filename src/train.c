@@ -37,8 +37,50 @@
 
 /* ------------------------------------------------------------------ one training run */
 volatile sig_atomic_t g_stop = 0;      /* set by Ctrl-C in the TUI to stop training early */
-/*              layer_decay  ckpt_every ckpt_path  val_frac val_batches mask_answers seconds reverse_roles start_frac */
-TrainOpts topt = { 1.0,        0,         NULL,      0.01,    4,          0,            0,      0,            0,       0,       0 };
+TrainOpts topt = { .layer_decay = 1.0, .val_frac = 0.01, .val_batches = 4 };   /* every field not named is 0 / NULL */
+
+/* ---- OPTIMIZER STATE (--opt-state) ----
+ * AdamW's running averages (m, v) and its step count are not part of the model file, so a resumed run normally starts
+ * the optimizer from zero. With --opt-state they are written next to the model as "<model>.opt" and read back on --load.
+ * Layout: magic "SGPTOPT1", then 4 uint64 (sizeof(real), n, step, hash of the weights), then n reals m, n reals v.
+ * The hash ties the file to exactly one set of weights: a stale or mismatched .opt file is ignored, never applied. */
+static uint64_t params_hash(const Model *M) { return fnv1a((const unsigned char *)M->params, M->n * sizeof(real)); }
+static char *opt_name(const char *model_path)
+{
+    size_t n = strlen(model_path) + 5; char *s = malloc(n); if (s) snprintf(s, n, "%s.opt", model_path); return s;
+}
+static void opt_save(const Model *M, const char *model_path, long step)
+{
+    size_t pb = M->n * sizeof(real), len = 8 + 4 * sizeof(uint64_t) + 2 * pb;
+    unsigned char *b = malloc(len); char *name = opt_name(model_path);
+    if (b && name)
+    {
+        uint64_t h[4] = { sizeof(real), M->n, (uint64_t)step, params_hash(M) };
+        memcpy(b, "SGPTOPT1", 8); memcpy(b + 8, h, sizeof h);
+        memcpy(b + 8 + sizeof h, M->m, pb); memcpy(b + 8 + sizeof h + pb, M->v, pb);
+    }
+    if (!b || !name || write_file_atomic(name, b, len)) printf("  optimizer state NOT saved for %s\n", model_path);
+    free(b); free(name);
+}
+/* Fill M->m and M->v from "<model_path>.opt". Returns the step count stored there, or 0 if nothing was restored. */
+static long opt_restore(Model *M, const char *model_path)
+{
+    char *name = opt_name(model_path); FILE *f = name ? fopen(name, "rb") : NULL;
+    if (!f) { printf("optimizer state: no %s.opt, starting fresh\n", model_path); free(name); return 0; }
+    char magic[8]; uint64_t h[4]; long step = 0;
+    if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, "SGPTOPT1", 8) && fread(h, sizeof h, 1, f) == 1 &&
+        h[0] == sizeof(real) && h[1] == M->n && h[3] == params_hash(M) &&
+        fread(M->m, sizeof(real), M->n, f) == M->n && fread(M->v, sizeof(real), M->n, f) == M->n)
+    {
+        step = (long)h[2]; printf("optimizer state restored from %s (step %ld)\n", name, step);
+    }
+    else
+    {
+        memset(M->m, 0, M->n * sizeof(real)); memset(M->v, 0, M->n * sizeof(real));
+        printf("optimizer state: %s does not match this model, starting fresh\n", name);
+    }
+    fclose(f); free(name); return step;
+}
 
 /* Write the model to topt.ckpt_path without ever leaving a half-written file there: write path.tmp, then rename. */
 /* Percentage of positions (that have a target) where the model's single most likely token was the right one. Must be called after
@@ -66,14 +108,13 @@ static void hms(double s, char *out, size_t n)                       /* seconds 
     long t = (long)(s + 0.5); snprintf(out, n, "%ld:%02ld:%02ld", t / 3600, t / 60 % 60, t % 60);
 }
 
-static void checkpoint(const Model *M, int step, int steps)
+static void checkpoint(const Model *M, int step, int steps, long opt_step)
 {
     const char *path = topt.ckpt_path ? topt.ckpt_path : "checkpoint.bin";
-    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    size_t len; unsigned char *b = model_to_buf(M, &len);
-    FILE *f = fopen(tmp, "wb");
-    if (f && fwrite(b, 1, len, f) == len && fclose(f) == 0 && rename(tmp, path) == 0)
+    size_t len = 0; unsigned char *b = model_to_buf(M, &len);
+    if (b && write_file_atomic(path, b, len) == 0)
     {
+        if (topt.opt_state && !M->lora) opt_save(M, path, opt_step);
         if (steps > 0) printf("  checkpoint: step %d/%d saved to %s (schedule at %.1f%%: resume with --load and --start-frac %.3f)\n", step, steps, path, 100 * g_sched, g_sched);
         else printf("  checkpoint: step %d saved to %s (schedule at %.1f%%: resume with --load and --start-frac %.3f)\n", step, path, 100 * g_sched, g_sched);
     }
@@ -83,13 +124,19 @@ static void checkpoint(const Model *M, int step, int steps)
 
 /* Mean loss on the held-out batches. forward() reuses the training activation buffers, which is safe: the
  * next training step runs its own forward() first. Nothing is trained or changed here. */
-static double val_loss(Model *M, Acts *a, int *x, int *y, int B, int T)
+/* *bpb gets BITS PER BYTE: total surprise in bits divided by the bytes of text it was spent on. Unlike loss (per token) it can be
+ * compared between models with different vocabularies, on the same validation text and the same --answer-only setting. */
+static double val_loss(Model *M, Acts *a, int *x, int *y, int B, int T, double *bpb)
 {
-    double s = 0;
+    double s = 0, nats = 0, bytes = 0;
     for (int j = 0; j < topt.val_batches; j++)
     {
-        get_val_batch(x, y, B, T, j); s += (double)forward(M, a, x, y);
+        get_val_batch(x, y, B, T, j); double l = (double)forward(M, a, x, y); s += l;
+        long cnt = 0;                                    /* bytes spelled by the target tokens that were scored */
+        for (int i = 0; i < B * T; i++) if (y[i] >= 0) { cnt++; bytes += M->tok.slen ? M->tok.slen[y[i]] : 1; }
+        nats += l * (double)cnt;
     }
+    *bpb = bytes > 0 ? nats / log(2.0) / bytes : 0;
     return s / topt.val_batches;
 }
 
@@ -101,6 +148,10 @@ int train_steps(Model *M, int depth, int ft, int train_emb, int steps, int B, in
     int *x = malloc(sizeof(int) * B * T), *y = malloc(sizeof(int) * B * T); Range r[MAXR];
     /* a new stage changes which weights matter, so stale moment estimates would mislead Adam */
     memset(M->m, 0, M->n * sizeof(real)); memset(M->v, 0, M->n * sizeof(real)); lora_reset_opt(M);         /* fresh optimizer */
+    /* --opt-state: continue the averages of the loaded model instead. t0_opt = optimizer steps already taken (for bias correction) */
+    long t0_opt = 0;
+    if (topt.opt_state && topt.opt_load && !M->lora) t0_opt = opt_restore(M, topt.opt_load);
+    topt.opt_load = NULL;                                  /* only the first stage starts from the loaded weights */
     /* frozen layers (< ft) get one shared scratch; trainable ones keep their activations for backward */
     Acts a; acts_alloc(&a, c, B, T, depth, ft, 1); g_stop = 0;
     data_split(T);                                                          /* hold out the validation tail, if the text is long enough */
@@ -131,7 +182,7 @@ int train_steps(Model *M, int depth, int ft, int train_emb, int steps, int B, in
         if (g_stop || timeup)
         {
             if (timeup) printf("  time limit reached after %d steps\n", step); else printf("  stopped early at step %d\n", step);
-            if (done > 0 && (timed || topt.ckpt_every > 0)) checkpoint(M, step, timed ? 0 : steps);
+            if (done > 0 && (timed || topt.ckpt_every > 0)) checkpoint(M, step, timed ? 0 : steps, t0_opt + done);
             break;
         }
         double warm = (step + 1.0) / warmup; if (warm > 1) warm = 1;
@@ -151,7 +202,7 @@ int train_steps(Model *M, int depth, int ft, int train_emb, int steps, int B, in
         }
         /* step+1: Adam bias correction needs t to start at 1; wd = 0, clip = 1.0 */
         double cur_lr = lr * warm * cs;
-        if (M->lora) lora_step(M, (real)cur_lr, step + 1, 1.0); else adamw_step(M, r, nr, (real)cur_lr, step + 1, 0, 1.0);
+        if (M->lora) lora_step(M, (real)cur_lr, step + 1, 1.0); else adamw_step(M, r, nr, (real)cur_lr, (int)(t0_opt + step + 1), 0, 1.0);
         done++;
         if (logstep)
         {
@@ -166,20 +217,21 @@ int train_steps(Model *M, int depth, int ft, int train_emb, int steps, int B, in
             double lv = (double)loss; char cf[96]; snprintf(cf, sizeof cf, " (conf %.1f%%, acc %.1f%%)", 100 * exp(-lv), acc);
             if (tch) { size_t l = strlen(cf); snprintf(cf + l, sizeof cf - l, " kl %.3f", klv); }       /* how far the student has drifted from the teacher */
             if (ntier > 1) { size_t l = strlen(sc); snprintf(sc + l, sizeof sc - l, " tiers %d/%d", data_tiers_open(), ntier); }
-            if (nval) { double vl = val_loss(M, &a, x, y, B, T); printf("  [d%d] %s%s loss %.4f%s  val %.4f (conf %.1f%%)%s\n", depth, head, sc, lv, cf, vl, 100 * exp(-vl), gn); }
+            if (nval) { double bpb = 0, vl = val_loss(M, &a, x, y, B, T, &bpb); printf("  [d%d] %s%s loss %.4f%s  val %.4f (conf %.1f%%, bpb %.3f)%s\n", depth, head, sc, lv, cf, vl, 100 * exp(-vl), bpb, gn); }
             else printf("  [d%d] %s%s loss %.4f%s%s\n", depth, head, sc, lv, cf, gn);
             fflush(stdout);
         }
-        if (topt.ckpt_every > 0 && (step + 1) % topt.ckpt_every == 0 && (timed || step + 1 < steps)) checkpoint(M, step + 1, timed ? 0 : steps);
+        if (topt.ckpt_every > 0 && (step + 1) % topt.ckpt_every == 0 && (timed || step + 1 < steps)) checkpoint(M, step + 1, timed ? 0 : steps, t0_opt + done);
     }
     if (timed && done > 0)
     {
         double passes = (double)done * B * T * accum / (double)(ndata - nval);
         hms(now_sec() - t0, e1, sizeof e1);
         printf("  timed run finished: %d steps in %s, about %.2f passes over the training text, schedule ended at %.1f%%", done, e1, passes, 100 * g_sched);
-        if (nval) { double vl = val_loss(M, &a, x, y, B, T); printf(", final val loss %.4f (conf %.1f%%)", vl, 100 * exp(-vl)); }
+        if (nval) { double bpb = 0, vl = val_loss(M, &a, x, y, B, T, &bpb); printf(", final val loss %.4f (conf %.1f%%, bpb %.3f)", vl, 100 * exp(-vl), bpb); }
         printf("\n");
     }
+    if (topt.opt_state && !M->lora && done > 0) opt_save(M, topt.ckpt_path ? topt.ckpt_path : "checkpoint.bin", t0_opt + done);   /* matches the final weights */
     teacher_free(tch);
     acts_free(&a); free(x); free(y); return done;
 }
@@ -229,6 +281,14 @@ int teach_pair(Model *M, const char *q, const char *a, int steps, double lr, dou
     const Config *c = &M->c; int T = c->T, depth = c->L;
     size_t need = strlen(q) + strlen(a) + 40; char *text = malloc(need);
     snprintf(text, need, "User: %s\nAssistant: %s\n\n", q, a);
+    /* the whole lesson must fit in the context, or (part of) the answer would never be trained on. -1 = nothing was done. */
+    int *probe = malloc((strlen(text) + 1) * sizeof(int));
+    size_t ntok = tok_encode(&M->tok, (const unsigned char *)text, strlen(text), probe); free(probe);
+    if (ntok > (size_t)T + 1)
+    {
+        printf("lesson is too long: %zu tokens, but the context holds %d. Shorten the question or answer.\n", ntok, T);
+        free(text); return -1;
+    }
     int use_c = ndata > (size_t)T + nval + 2;                    /* the original text is loaded and tokenized: rehearse on it too */
     int B = use_c ? 4 : (teach_n + 1 > 4 ? 4 : teach_n + 1);
     int *x = malloc(sizeof(int) * B * T), *y = malloc(sizeof(int) * B * T); Range r[MAXR];

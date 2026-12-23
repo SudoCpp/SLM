@@ -27,6 +27,7 @@
  * different base model than the one it was trained on.
  */
 #include "sgpt.h"
+#include "blas_helpers.h"   /* optional CBLAS path, built only with -DHAVE_BLAS */
 
 #define NM 4                                   /* adapted matrices per layer */
 
@@ -61,6 +62,12 @@ static void mat_list(Model *M, Lora *Lr)
 /* W = W0 + s * B * A for one matrix. */
 static void mat_apply(const LMat *m, int r, real s)
 {
+#ifdef HAVE_BLAS
+    size_t nw = (size_t)m->out * (size_t)m->in;
+    memcpy(m->W, m->W0, nw * sizeof(real));
+    sgpt_gemm(CblasNoTrans, CblasNoTrans, m->out, m->in, r,
+              s, m->B, r, m->A, m->in, (real)1.0, m->W, m->in);
+#else
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < m->out; o++)
     {
@@ -73,6 +80,7 @@ static void mat_apply(const LMat *m, int r, real s)
             for (int i = 0; i < m->in; i++) w[i] += sb * a[i];
         }
     }
+#endif
 }
 
 /* Hash of the frozen base weights, to recognise the base model an adapter belongs to. */
@@ -131,6 +139,12 @@ void lora_reset_opt(Model *M)
 /* Gradients of A and B from dW (see the header): dB = s dW A^T, dA = s B^T dW. */
 static void mat_grads(LMat *m, int r, real s)
 {
+#ifdef HAVE_BLAS
+    sgpt_gemm(CblasNoTrans, CblasTrans, m->out, r, m->in,
+              s, m->dW, m->in, m->A, m->in, (real)0.0, m->gB, r);
+    sgpt_gemm(CblasTrans, CblasNoTrans, r, m->in, m->out,
+              s, m->B, r, m->dW, m->in, (real)0.0, m->gA, m->in);
+#else
     #pragma omp parallel for schedule(static)
     for (int o = 0; o < m->out; o++)
     {
@@ -153,6 +167,7 @@ static void mat_grads(LMat *m, int r, real s)
             for (int i = 0; i < m->in; i++) ga[i] += sb * dw[i];
         }
     }
+#endif
 }
 
 /* Gradients of A and B only (no update): used by the self test. */
