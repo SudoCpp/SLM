@@ -10,12 +10,21 @@
 
 ------------------------------------------------------------------------
 
+## New here? Read this first
+
+The program does one thing: it **reads a lot of text and learns to guess what comes next**. If you train it on conversations, "what comes next" after a question is an answer, so it appears to chat.
+
+- **To run it,** read chapters 1 to 3, then the first walkthrough in 3A.
+- **To train it well,** read chapters 4 to 8 and 12.
+- **To understand how it works,** read chapters 16 to 18.
+- **When a word is unfamiliar,** check the glossary at the end.
+
 ## Contents
 
 1.  [What this project is --- and is
     not](#1-what-this-project-is--and-is-not)
 2.  [Choose a workflow](#2-choose-a-workflow)
-3.  [Build and verify](#3-build-and-verify)
+3.  [Build and verify](#3-build-and-verify), then [your first run](#3a-your-first-run-step-by-step)
 4.  [The important concepts](#4-the-important-concepts)
 5.  [Choosing a model size](#5-choosing-a-model-size)
 6.  [Choosing and preparing data](#6-choosing-and-preparing-data)
@@ -103,6 +112,10 @@ change one major variable at a time.
 ------------------------------------------------------------------------
 
 ## 2. Choose a workflow
+
+![Workflow from build to use](docs/images/manual/workflow.svg)
+
+*The usual path. Training is normally repeated several times.*
 
 You can use the program in two main ways.
 
@@ -226,21 +239,60 @@ it fails, investigate before trusting training results.
 
 ### Protect long-running jobs
 
-Do not rebuild over the executable that a long training run is currently
-using. Build into a separate directory and copy the executable when
-appropriate:
+Every build directory writes its programs to the same `bin/` folder, so building "somewhere else" still replaces `bin/stacked_gpt`. Before a long run, copy the program and start the job from the copy:
 
-``` bash
-cmake -S . -B /tmp/slm-build -DCMAKE_BUILD_TYPE=Release
-cmake --build /tmp/slm-build
+```bash
+cp bin/stacked_gpt /tmp/stacked_gpt_run
+/tmp/stacked_gpt_run --data data/child_farm.txt --stages 2 --steps 300
 ```
 
-For a long run, you can also run a copy of the executable. This avoids
-accidentally replacing the program while a job is running.
+Later builds can then not disturb the running job.
 
-------------------------------------------------------------------------
+## 3A. Your first run, step by step
+
+This walkthrough checks that everything works. The model it makes is tiny and will talk nonsense, which is expected. Run the commands from the repository root.
+
+**Step 1. Build.**
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+**Step 2. Test.** `./bin/stacked_gpt --selftest` should end with `SELFTEST PASSED`. Stop here if it does not.
+
+**Step 3. Train a tiny model.**
+
+```bash
+mkdir -p models
+./bin/stacked_gpt --data data/child_farm.txt --answer-only \
+  --embd 32 --heads 2 --seq 64 --vocab 300 --batch 4 \
+  --stages 2,4 --steps 100,100 --init copy --save models/tiny.bin
+```
+
+**Step 4. Watch the output.** The lines below come from the HOWTO's recorded run of these settings on a smaller file (`farm_small.txt`), so your numbers will differ.
+
+```text
+[d2] step 1/100   loss 5.7073 (conf 0.3%, acc 3.0%)    val 5.7066
+[d2] step 51/100  loss 4.0810 (conf 1.7%, acc 9.5%)    val 4.1101
+[d2] step 100/100 loss 3.7939 (conf 2.3%, acc 18.8%)   val 3.8185
+```
+
+The loss falls, so the model is learning. A first loss near 5.7 is what pure guessing among 300 tokens gives, because -ln(1/300) is about 5.7.
+
+**Step 5. Try it.**
+
+```bash
+./bin/stacked_gpt --load models/tiny.bin --talk
+```
+
+Press Ctrl-D to quit. Broken words after 200 steps do not mean the program is broken. For useful replies you need more data, a larger model and much more training (see recipe 13C).
 
 ## 4. The important concepts
+
+![Pipeline from text to next token](docs/images/manual/pipeline.svg)
+
+*The whole model in one picture. The settings below control the size of these boxes.*
 
 Before changing model settings, it helps to understand what they
 control.
@@ -272,6 +324,10 @@ vocabulary.
 **Avoid:** choosing a huge vocabulary simply because a larger number
 sounds more capable. Rare tokens consume vocabulary capacity without
 necessarily helping the model.
+
+![BPE merging letters into larger tokens](docs/images/manual/bpe_merges.svg)
+
+*Merging lets the same text fit in fewer tokens.*
 
 ### Context length (`--seq`)
 
@@ -314,6 +370,19 @@ corpus, or training on limited CPU resources.
 
 A wider model is not a substitute for clean, relevant data or enough
 training.
+
+### How big will my model be?
+
+As a rough estimate, the parameter count is about `12 × layers × width²` plus `vocabulary × width` for the embedding table. It leaves out smaller items, so use the count the program prints at start-up as the real figure.
+
+| Width | Layers | Vocabulary | Rough size |
+|---:|---:|---:|---:|
+| 32 | 4 | 300 | 0.06 million |
+| 64 | 4 | 512 | 0.23 million |
+| 128 | 6 | 1024 | 1.3 million |
+| 128 | 10 | 1024 | 2.1 million |
+
+The output layer is not counted separately because it reuses ("ties") the embedding table. Doubling the width makes the layers about four times bigger. Doubling the layer count only doubles them.
 
 ### Attention heads (`--heads`)
 
@@ -392,6 +461,13 @@ This order helps identify whether a change actually helped.
 ------------------------------------------------------------------------
 
 ## 6. Choosing and preparing data
+
+Think of the data as the model's whole world. It can only pick up words, facts and habits that appear there. Before training, open the file and check that:
+
+- every question is followed by the kind of answer you want;
+- the labels are spelled the same way everywhere (`User:` and `Assistant:`);
+- there are several phrasings of each question, not one repeated;
+- leftover page headers, menus and markup have been removed.
 
 The model learns patterns from the text it receives. Data quality and
 format matter as much as many model settings.
@@ -495,6 +571,10 @@ all text, including both sides of a transcript.
 The mask does not magically identify arbitrary speakers. Make sure your
 data uses the expected labels.
 
+![Input tokens, targets and the answer-only mask](docs/images/manual/targets_mask.svg)
+
+*Real tokens may be smaller than whole words.*
+
 ### `--reverse-roles`
 
 For CHILDES `.cha` transcripts, the default role mapping is parent =
@@ -509,6 +589,8 @@ Reversing roles changes what the model is trained to predict.
 ------------------------------------------------------------------------
 
 ## 7. Training options, explained
+
+A **step** is one small correction: read a few examples, measure the mistakes, adjust the weights. Training is thousands of these. The options below decide how many steps, how large each correction is, and which weights may change.
 
 ### 7.1 Training stages: `--stages` and `--steps`
 
@@ -571,6 +653,7 @@ Example:
 
 The second stage adds two layers. With freezing enabled, those new
 layers train while the earlier layers and embedding remain fixed.
+The final normalization also keeps training.
 
 **Use it when:** you want to add depth while preserving the weights
 already learned by the existing layers.
@@ -634,6 +717,10 @@ Default:
 
 The documented schedule includes a 50-step warm-up followed by cosine
 decay toward approximately 10% of the starting learning rate.
+
+![Learning rate schedule](docs/images/manual/lr_schedule.svg)
+
+*With the default 3e-3, the rate halfway through the curve is 1.65e-3 and it ends near 3e-4.*
 
 **Too high:** training can become unstable or fail to improve.
 
@@ -830,6 +917,10 @@ Do not assume sparse attention is always faster for every configuration
 or that dense attention always produces better answers. Measure the
 actual workload.
 
+![Sparse attention pattern](docs/images/manual/sparse_attention.svg)
+
+*Position 64 with window 32, stride 8 and sink 2. It shows the idea; exact edge positions are set in `src/sparse_attention.c`.*
+
 ### 7.14 `--distill`
 
 ![Self-distillation keeps the new model near its starting behavior](docs/images/distill.svg)
@@ -875,6 +966,42 @@ Example:
 ```
 
 This replaces `--data`; it is not an additional data source.
+
+#### How tiers work
+
+A **tier** is one text file holding material of one difficulty level. You list the files from simplest to hardest. Think of school grades, except that the earlier grades are never dropped.
+
+For example:
+
+| Tier | What it might contain | Example reply |
+|---|---|---|
+| 1 | Names, animals, colours, counting | "A cow says moo." |
+| 2 | Full sentences and addition | "Two hens and one more hen make three hens." |
+| 3 | Stories, subtraction, explanations | "We had five eggs and used two, so three are left." |
+
+**When each tier opens.** With `K` tiers, numbering them from 0, tier `k` opens at `ramp × k / K` of the run. With 3 tiers and the default ramp of 0.6:
+
+| Tier in the log and file list | Opens at | In a 2-hour run | In a 1000-step run |
+|---|---:|---:|---:|
+| First | 0% | start | step 0 |
+| Second | 20% | 24 minutes | step 200 |
+| Third | 40% | 48 minutes | step 400 |
+
+A larger ramp opens them later. With `--curriculum-ramp 0.9`, they open at 0%, 30% and 60%.
+
+**How the open tiers are mixed.** Each time the program picks training text, it first chooses an open tier, then a random window inside that tier. The newest open tier is twice as likely to be chosen as each older one.
+
+![Share of picks from each tier](docs/images/manual/tier_mix.svg)
+
+Over the whole run that works out to about 42% from the first tier, 28% from the second and 30% from the third. These are expected shares, so a real run will vary a little.
+
+**What you see in the log.** `tiers 1/3` means one of three tiers is open, then `2/3` and `3/3`.
+
+**Things to watch.**
+
+- Validation text comes from the end of the last tier, so `val` looks poor until that tier opens.
+- A tier shorter than one context window is skipped. Aim for at least a few thousand tokens in each.
+- When resuming with `--start-frac`, the same tiers are open as at that point in the original run.
 
 The default ramp is `0.6`, meaning the tiers are introduced over the
 first 60% of the schedule. Earlier tiers remain available after later
@@ -954,6 +1081,8 @@ adapter to replace the need for useful training data. - You need every
 part of the model, including embeddings and normalization parameters, to
 be trainable.
 
+![Which weights get LoRA adapters](docs/images/lora_where.svg)
+
 The base model must match the one used to create an adapter. Loading an
 adapter against a different base model is not a valid continuation.
 
@@ -1025,6 +1154,8 @@ trade-off.
 
 ## 9. Using a trained model
 
+Loading a model does not change the file. It only changes if you train (or use `/teach`) and then save.
+
 ### Save a model: `--save`
 
 ``` bash
@@ -1090,6 +1221,10 @@ It only changes how it samples from its predicted token distribution.
 
 Use lower values for stable demonstrations and higher values when
 exploring possible continuations.
+
+![Effect of temperature on probabilities](docs/images/manual/temperature.svg)
+
+*Low temperature almost always picks the top token. High temperature gives the others a real chance.*
 
 ### `--len`
 
@@ -1439,6 +1574,20 @@ guarantee that the model's answer is correct.
 For open-ended language, multiple next tokens may be reasonable.
 Therefore, top-1 accuracy and confidence need not reach 100%.
 
+![Training and validation loss curves](docs/images/manual/overfitting.svg)
+
+*If only the training line keeps falling, add more varied data or stop earlier.*
+
+**Turning loss into something you can picture**
+
+| Loss | `conf` = 100 × exp(-loss) |
+|---:|---:|
+| 5.70 | 0.3% |
+| 2.30 | 10% |
+| 0.69 | 50% |
+| 0.10 | 90% |
+| 0.05 | 95% |
+
 ### Resuming a run
 
 1.  Find the latest `sched` percentage in the old log or checkpoint
@@ -1665,7 +1814,8 @@ that context.
 ### The executable changes during a long run
 
 A build writes the program to `bin/`. Do not rebuild over the executable
-used by a running process. Build elsewhere or run a protected copy.
+used by a running process, even from another build directory. Run a protected
+copy of the program instead.
 
 ### The TUI warns about unsaved changes
 
@@ -1987,9 +2137,9 @@ The embedding table maps each token ID to a vector of `C` numbers.
 
 If the vocabulary has `V` tokens and the model width is `C`, the token embedding table has approximately:
 
-\[
+```math
 V \times C
-\]
+```
 
 learned values.
 
@@ -2030,15 +2180,17 @@ x
                                             next block
 ```
 
-![Original one-step training diagram](docs/images/training_step.svg)
+![Structure of a transformer block](docs/images/manual/transformer_block.svg)
+
+*LayerNorm prepares the input, the part computes a correction, and the plus adds it back.*
 
 ### Residual stream
 
 Think of the residual stream as a working representation carried from layer to layer. A sub-layer computes an update and adds it to the existing representation:
 
-\[
+```math
 x_{\text{new}} = x + f(x)
-\]
+```
 
 This matters for learning and for progressive stacking:
 
@@ -2061,6 +2213,10 @@ A token's meaning depends on context. The word “bank” means something differ
 
 Attention gives each position a way to compute how much information to gather from other positions.
 
+![Attention weights between words](docs/images/manual/attention_example.svg)
+
+*A language model only looks backwards, so "bank" can use "river" but "river" cannot use "bank".*
+
 The model projects the current representation into three vectors:
 
 - **Query (Q):** what this position is looking for.
@@ -2069,13 +2225,13 @@ The model projects the current representation into three vectors:
 
 For one query, attention compares its query vector against keys. The scores are scaled, passed through softmax, and used to form a weighted sum of values.
 
-\[
+```math
 \operatorname{Attention}(Q,K,V)
 =
 \operatorname{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V
-\]
+```
 
-The division by \(\sqrt{d_k}\) prevents dot products from becoming too large as the head dimension grows. Softmax turns the scores into nonnegative weights that sum to one.
+The division by $`\sqrt{d_k}`$ prevents dot products from becoming too large as the head dimension grows. Softmax turns the scores into nonnegative weights that sum to one.
 
 ### Multiple heads
 
@@ -2083,9 +2239,9 @@ Instead of performing one attention operation over the full width, the model spl
 
 If width is `C` and there are `NH` heads:
 
-\[
+```math
 d_k = C / NH
-\]
+```
 
 The project requires the width to divide evenly by the head count and the head dimension to be even for its positional rotation implementation.
 
@@ -2141,9 +2297,9 @@ Why expand to `4C`? The wider hidden representation gives the network more inter
 
 Why use an activation? Two linear transformations with no nonlinearity collapse mathematically into one linear transformation:
 
-\[
+```math
 W_2(W_1x) = (W_2W_1)x
-\]
+```
 
 The activation prevents that collapse. It lets the MLP represent more complex functions.
 
@@ -2155,9 +2311,9 @@ After the final transformer block and final normalization, the model projects th
 
 Softmax converts logits into probabilities:
 
-\[
+```math
 p_i = \frac{e^{z_i}}{\sum_j e^{z_j}}
-\]
+```
 
 The probabilities sum to one. A high probability means the model considers that token a likely continuation given the context and learned parameters.
 
@@ -2169,9 +2325,9 @@ During training, the correct next token is known from the corpus. The model's pr
 
 For a single target token:
 
-\[
+```math
 L = -\ln(p_{\text{correct}})
-\]
+```
 
 If the model gives the correct token a probability close to 1, the loss is close to 0. If it gives the correct token a very small probability, the loss is large.
 
@@ -2185,9 +2341,9 @@ A model may have hundreds of thousands or millions of parameters. The loss is on
 
 Backpropagation applies the chain rule to calculate the derivative of the loss with respect to each parameter:
 
-\[
+```math
 \frac{\partial L}{\partial w}
-\]
+```
 
 This derivative is the **gradient**.
 
@@ -2283,9 +2439,9 @@ The self-test checks mathematical and structural invariants, including:
 
 For a parameter `w`, a numerical approximation to its derivative is:
 
-\[
+```math
 \frac{L(w+h)-L(w-h)}{2h}
-\]
+```
 
 The self-test compares this approximation with the derivative computed by backpropagation.
 
@@ -2329,23 +2485,19 @@ The activation function decides how each hidden value is transformed before the 
 
 Imagine a network with two matrix multiplications but no activation between them:
 
-\[
+```math
 y = W_2(W_1x)
-\]
+```
 
 Matrix multiplication is linear. The two matrices can be multiplied together:
 
-\[
+```math
 y = (W_2W_1)x
-\]
+```
 
 So the two layers are equivalent to one linear transformation. Adding more linear layers does not fix this.
 
-An activation function changes that. In general:
-
-\[
-f(W_1x) \neq W_2^{-1}x
-\]
+An activation function changes that: once `f` sits between the matrices, `W2 f(W1 x)` can no longer be multiplied out into a single matrix.
 
 The nonlinear operation gives the network the ability to construct complex relationships from simpler transformations.
 
@@ -2357,32 +2509,36 @@ The implementation in `src/activations.c` defines six activation types:
 
 | ID | Activation | Formula |
 |---:|---|---|
-| 0 | GELU | \(x\Phi(x)\), implemented with a tanh approximation |
-| 1 | ReLU² (`relu2`) | \(x^2\) if \(x>0\), otherwise 0 |
-| 2 | Tanh | \(\tanh(x)\) |
-| 3 | SiLU | \(x\sigma(x)\) |
-| 4 | Linear | \(x\) |
-| 5 | Sigmoid | \(\sigma(x)=1/(1+e^{-x})\) |
+| 0 | GELU | $`x\Phi(x)`$, implemented with a tanh approximation |
+| 1 | ReLU² (`relu2`) | $`x^2`$ if $`x>0`$, otherwise 0 |
+| 2 | Tanh | $`\tanh(x)`$ |
+| 3 | SiLU | $`x\sigma(x)`$ |
+| 4 | Linear | $`x`$ |
+| 5 | Sigmoid | $`\sigma(x)=1/(1+e^{-x})`$ |
 
-Here, \(\Phi(x)\) is the standard normal cumulative distribution function and \(\sigma(x)\) is the logistic sigmoid.
+Here, $`\Phi(x)`$ is the standard normal cumulative distribution function and $`\sigma(x)`$ is the logistic sigmoid.
+
+![Graphs of the six activation functions](docs/images/manual/activations.svg)
+
+*A flat part of a curve means that small input changes barely affect the output, so learning through that unit is slow.*
 
 The project uses GELU by default. The `--mixed-act` option assigns different activation functions to different hidden units.
 
 ## 17.3 GELU — smooth selective activation
 
-<badge color="success">Project default</badge>
+**This is the project default.**
 
 GELU is defined as:
 
-\[
+```math
 \operatorname{GELU}(x)=x\Phi(x)
-\]
+```
 
 The code uses the common tanh approximation:
 
-\[
+```math
 0.5x\left(1+\tanh\left(0.79788(x+0.044715x^3)\right)\right)
-\]
+```
 
 ### Intuition
 
@@ -2417,23 +2573,23 @@ There is no strong reason to replace GELU before you have a measured problem to 
 
 The project's `relu2` function is:
 
-\[
+```math
 f(x)=
 \begin{cases}
 x^2 & x>0\\
 0 & x\leq 0
 \end{cases}
-\]
+```
 
 Its derivative is:
 
-\[
+```math
 f'(x)=
 \begin{cases}
 2x & x>0\\
 0 & x\leq 0
 \end{cases}
-\]
+```
 
 ### Intuition
 
@@ -2475,15 +2631,15 @@ Avoid treating it as a drop-in improvement over GELU. If activations or gradient
 
 Tanh is:
 
-\[
+```math
 f(x)=\tanh(x)
-\]
+```
 
 Its derivative is:
 
-\[
+```math
 f'(x)=1-\tanh^2(x)
-\]
+```
 
 ### Intuition
 
@@ -2521,21 +2677,21 @@ Do not assume bounded outputs automatically make training more stable. If many u
 
 SiLU is:
 
-\[
+```math
 \operatorname{SiLU}(x)=x\sigma(x)
-\]
+```
 
 where:
 
-\[
+```math
 \sigma(x)=\frac{1}{1+e^{-x}}
-\]
+```
 
 Its derivative is:
 
-\[
+```math
 f'(x)=s(1+x(1-s)), \quad s=\sigma(x)
-\]
+```
 
 ### Intuition
 
@@ -2570,15 +2726,15 @@ Do not switch simply because it is used in another model family. Architecture, i
 
 Linear is:
 
-\[
+```math
 f(x)=x
-\]
+```
 
 Its derivative is:
 
-\[
+```math
 f'(x)=1
-\]
+```
 
 ### Intuition
 
@@ -2609,15 +2765,15 @@ Do not replace all nonlinear activations with linear. That would remove the MLP'
 
 Sigmoid is:
 
-\[
+```math
 \sigma(x)=\frac{1}{1+e^{-x}}
-\]
+```
 
 Its derivative is:
 
-\[
+```math
 \sigma'(x)=\sigma(x)(1-\sigma(x))
-\]
+```
 
 ### Intuition
 
@@ -2722,34 +2878,34 @@ Do not use it as a default performance optimization. Establish a GELU baseline f
 
 The forward pass computes:
 
-\[
+```math
 h = W_1x+b_1
-\]
+```
 
-\[
+```math
 a=f(h)
-\]
+```
 
-\[
+```math
 y=W_2a+b_2
-\]
+```
 
 During backpropagation, suppose the gradient arriving at `a` is:
 
-\[
+```math
 \frac{\partial L}{\partial a}
-\]
+```
 
 The gradient with respect to the pre-activation `h` is:
 
-\[
+```math
 \frac{\partial L}{\partial h}
 =
 \frac{\partial L}{\partial a}
 \odot f'(h)
-\]
+```
 
-The symbol \(\odot\) means element-by-element multiplication.
+The symbol $`\odot`$ means element-by-element multiplication.
 
 This is why the code needs both the activation and its derivative. A forward function without a correct backward derivative would produce incorrect weight updates.
 
@@ -2809,6 +2965,20 @@ Ablation is also expensive: the program performs additional forward passes for i
 # 18. The complete learning process, step by step
 
 This chapter connects the concepts into one training update. It is the most useful chapter to read when you want to understand what happens after you execute a command such as `--data corpus.txt --stages 4 --steps 500`.
+
+![Original one-step training diagram](docs/images/training_step.svg)
+
+### A worked example of one correction
+
+Suppose the text says the next token after "A cow says" is "moo".
+
+1. **Predict.** The model gives "moo" a probability of 10%.
+2. **Measure.** The loss is -ln(0.10) = 2.30.
+3. **Trace back.** Backpropagation finds which way each weight should move to raise that 10%.
+4. **Adjust.** The optimizer moves every trainable weight a small amount.
+5. **Repeat.** If "moo" later gets 50%, the loss for it is 0.69.
+
+One step changes very little. Learning comes from many steps over many different examples.
 
 ## 18.1 Before training begins
 
@@ -2884,9 +3054,9 @@ The training target identifies the correct next token. Cross-entropy penalizes t
 
 For each unmasked target:
 
-\[
+```math
 L_t=-\ln(p_t)
-\]
+```
 
 The batch loss is an average across the positions that contribute to training.
 
@@ -3153,8 +3323,8 @@ Example:
 ```bash
 bin/stacked_gpt \
   --db ~/Desktop/child_facts.db \
-  --fact name Casey \
-  --fact age six \
+  --fact name=Casey \
+  --fact age=six \
   --facts-list
 ```
 
@@ -3209,9 +3379,9 @@ At the start of the continuation, the model is copied as a frozen teacher. The m
 
 The loss combines ordinary next-token learning with a KL-divergence penalty:
 
-\[
+```math
 L = L_{\text{cross-entropy}} + \lambda D_{\mathrm{KL}}(teacher \parallel student)
-\]
+```
 
 This encourages the student to learn the new targets without moving too far from the teacher's previous probability distribution.
 
@@ -3416,7 +3586,7 @@ If you are learning how language models work, read the code in this order:
 
 ## 21.2 Original diagrams included in this manual
 
-The repository's existing SVG illustrations are referenced using relative paths so they render directly on GitHub and in Markdown viewers that support SVG:
+The diagrams added to this edition are in `docs/images/manual/`. The repository's existing SVG illustrations are referenced using relative paths so they render directly on GitHub and in Markdown viewers that support SVG:
 
 - `docs/images/ideas_map.svg` — architecture and file relationships.
 - `docs/images/training_step.svg` — training-step flow.
@@ -3447,3 +3617,35 @@ The most important idea to take away is that a language model is not one mysteri
 
 Every major step has a corresponding source file in this repository. The purpose of this manual is to make those connections visible, so the code can be read as an implementation of the ideas rather than as a collection of unrelated C functions.
 
+
+---
+
+# Glossary
+
+| Word | Plain meaning |
+|---|---|
+| Activation function | A simple curve applied to numbers inside the MLP so it can learn non-straight-line patterns |
+| Adapter (LoRA) | A small add-on set of weights trained instead of the main model |
+| Attention | The part that lets a token collect information from earlier tokens |
+| Backpropagation | Working out how each weight contributed to the error |
+| Batch | The examples processed together for a step |
+| BPE | A method that joins frequent pairs of pieces into larger tokens |
+| Checkpoint | A copy of the model saved during training |
+| Context length | How many tokens the model can consider at once |
+| Curriculum | Training on easier material first |
+| Distillation | Penalizing a model for drifting from an earlier copy of itself |
+| Embedding | The list of numbers that represents a token |
+| Epoch | One full pass over the training data |
+| Gradient | The direction and strength of change that would raise the loss |
+| Inference | Using a trained model to generate text |
+| Learning rate | How large each correction is |
+| Logits | Raw scores before they become probabilities |
+| Loss | A number for how wrong the predictions are; lower is better |
+| MLP | The small two-layer network inside each block |
+| Optimizer | The rule that turns gradients into weight changes |
+| Overfitting | Memorizing the training text without handling new text well |
+| Parameter / weight | One learned number |
+| Softmax | Turns scores into probabilities that add to 100% |
+| Tier | One curriculum file, holding material of one difficulty level |
+| Token | A piece of text the model treats as one unit |
+| Validation data | Text kept aside to check the model, never trained on |
