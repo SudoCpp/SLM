@@ -35,5 +35,6 @@
 void grow_copy(Model *M, int old, int new_)
 {
     size_t ls = layer_size(&M->c);
-    for (int i = old; i < new_; i++) memcpy(M->P.l[i].ln1w, M->P.l[i - old].ln1w, ls * sizeof(real));
+    for (int i = old; i < new_; i++)
+        memcpy(M->P.l[i].ln1w, M->P.l[i - old].ln1w, ls * sizeof(real));
 }

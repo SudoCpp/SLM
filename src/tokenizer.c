@@ -108,8 +108,15 @@
  * (nm = 0, no merges: a pure byte tokenizer). Safe to call on a zeroed struct. */
 void tok_free(Tokenizer *t)
 {
-    if (t->str) for (int i = 0; i < 256 + t->nm; i++) free(t->str[i]);
-    free(t->str); free(t->slen); free(t->ma); free(t->mb); free(t->hk); free(t->hv);
+    if (t->str)
+        for (int i = 0; i < 256 + t->nm; i++)
+            free(t->str[i]);
+    free(t->str);
+    free(t->slen);
+    free(t->ma);
+    free(t->mb);
+    free(t->hk);
+    free(t->hv);
     memset(t, 0, sizeof *t);
 }
 /* Pack a pair of token ids into one 64-bit key: a in the high half, b in the low half.
@@ -122,7 +129,9 @@ static uint64_t pair_key(int a, int b)
  * high half down because the table index is taken from the LOW bits. */
 static size_t pair_hash(uint64_t k)
 {
-    k *= 0x9E3779B97F4A7C15ULL; k ^= k >> 32; return (size_t)k;
+    k *= 0x9E3779B97F4A7C15ULL;
+    k ^= k >> 32;
+    return (size_t)k;
 }
 
 /* Build the token strings and the lookup table from ma/mb (the only state that is saved
@@ -132,31 +141,43 @@ int tok_finalize(Tokenizer *t)
 {
     int n = 256 + t->nm;
     for (int m = 0; m < t->nm; m++)
-        if (t->ma[m] < 0 || t->ma[m] >= 256 + m || t->mb[m] < 0 || t->mb[m] >= 256 + m) return -1;
+        if (t->ma[m] < 0 || t->ma[m] >= 256 + m || t->mb[m] < 0 || t->mb[m] >= 256 + m)
+            return -1;
     /* byte string of every token: bytes are themselves, merged token = concatenation of its parts */
-    t->str = calloc((size_t)n, sizeof *t->str); t->slen = calloc((size_t)n, sizeof(int));
+    t->str = calloc((size_t)n, sizeof *t->str);
+    t->slen = calloc((size_t)n, sizeof(int));
     for (int i = 0; i < 256; i++)
     {
-        t->str[i] = malloc(1); t->str[i][0] = (unsigned char)i; t->slen[i] = 1;
+        t->str[i] = malloc(1);
+        t->str[i][0] = (unsigned char)i;
+        t->slen[i] = 1;
     }
     for (int m = 0; m < t->nm; m++)
     {
         int id = 256 + m, a = t->ma[m], b = t->mb[m], la = t->slen[a], lb = t->slen[b];
-        t->str[id] = malloc((size_t)la + lb); memcpy(t->str[id], t->str[a], la); memcpy(t->str[id] + la, t->str[b], lb);
+        t->str[id] = malloc((size_t)la + lb);
+        memcpy(t->str[id], t->str[a], la);
+        memcpy(t->str[id] + la, t->str[b], lb);
         t->slen[id] = la + lb;
     }
     /* hash table (a,b) -> m, load factor <= 0.5; 0xFF bytes mark every slot as empty */
-    t->hcap = 16; while (t->hcap < 2 * (size_t)t->nm + 2) t->hcap <<= 1;
-    t->hk = malloc(t->hcap * sizeof *t->hk); t->hv = malloc(t->hcap * sizeof *t->hv);
+    t->hcap = 16;
+    while (t->hcap < 2 * (size_t)t->nm + 2)
+        t->hcap <<= 1;
+    t->hk = malloc(t->hcap * sizeof *t->hk);
+    t->hv = malloc(t->hcap * sizeof *t->hv);
     memset(t->hk, 0xFF, t->hcap * sizeof *t->hk);
     for (int m = 0; m < t->nm; m++)
     {
-        uint64_t key = pair_key(t->ma[m], t->mb[m]); size_t mask = t->hcap - 1, s = pair_hash(key) & mask;
-        while (t->hk[s] != ~0ULL && t->hk[s] != key) s = (s + 1) & mask;
+        uint64_t key = pair_key(t->ma[m], t->mb[m]);
+        size_t mask = t->hcap - 1, s = pair_hash(key) & mask;
+        while (t->hk[s] != ~0ULL && t->hk[s] != key)
+            s = (s + 1) & mask;
         if (t->hk[s] == ~0ULL)
         {
-            t->hk[s] = key; t->hv[s] = m;
-        }     /* keep the first (lowest) rank */
+            t->hk[s] = key;
+            t->hv[s] = m;
+        } /* keep the first (lowest) rank */
     }
     return 0;
 }
@@ -164,11 +185,14 @@ int tok_finalize(Tokenizer *t)
  * from the home slot until the key (hit) or an empty slot (miss, key is absent). */
 static int tok_rank(const Tokenizer *t, int a, int b)
 {
-    if (!t->hcap) return -1;
-    uint64_t key = pair_key(a, b); size_t mask = t->hcap - 1, s = pair_hash(key) & mask;
+    if (!t->hcap)
+        return -1;
+    uint64_t key = pair_key(a, b);
+    size_t mask = t->hcap - 1, s = pair_hash(key) & mask;
     while (t->hk[s] != ~0ULL)
     {
-        if (t->hk[s] == key) return t->hv[s];
+        if (t->hk[s] == key)
+            return t->hv[s];
         s = (s + 1) & mask;
     }
     return -1;
@@ -182,8 +206,10 @@ static int tok_rank(const Tokenizer *t, int a, int b)
  * bytes >= 128 so UTF-8 multi-byte letters stay together), 1 = punctuation / symbols. */
 static int cclass(unsigned char c)
 {
-    if (c == ' ' || c == '\n' || c == '\t' || c == '\r') return 2;
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128) return 0;
+    if (c == ' ' || c == '\n' || c == '\t' || c == '\r')
+        return 2;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128)
+        return 0;
     return 1;
 }
 /* End (exclusive) of the chunk that starts at s[i]; always > i, so callers make progress.
@@ -191,33 +217,43 @@ static int cclass(unsigned char c)
 static size_t chunk_end(const unsigned char *s, size_t n, size_t i)
 {
     size_t j = i;
-    if (s[j] == ' ' && j + 1 < n && cclass(s[j + 1]) != 2) j++;     /* a lone space glues to the next word/punct run */
+    if (s[j] == ' ' && j + 1 < n && cclass(s[j + 1]) != 2)
+        j++; /* a lone space glues to the next word/punct run */
     if (cclass(s[j]) == 2)
     {
-        while (j < n && cclass(s[j]) == 2) j++;
-        if (j < n && s[j - 1] == ' ' && j - 1 > i) j--;           /* leave the last space for the next word */
+        while (j < n && cclass(s[j]) == 2)
+            j++;
+        if (j < n && s[j - 1] == ' ' && j - 1 > i)
+            j--; /* leave the last space for the next word */
     }
     else
     {
-        int cl = cclass(s[j]); while (j < n && cclass(s[j]) == cl) j++;
+        int cl = cclass(s[j]);
+        while (j < n && cclass(s[j]) == cl)
+            j++;
     }
-    if (j - i > MAXCHUNK) j = i + MAXCHUNK;                          /* cap so encode's fixed buffer suffices */
+    if (j - i > MAXCHUNK)
+        j = i + MAXCHUNK; /* cap so encode's fixed buffer suffices */
     return j;
 }
 
 /* Readable form of a token for messages: printable ASCII as is, \n, and \xNN for everything else. */
 static void tok_show(const Tokenizer *t, int id, char *out, size_t cap)
 {
-    size_t o = 0; out[0] = 0;
+    size_t o = 0;
+    out[0] = 0;
     for (int i = 0; i < t->slen[id] && o + 6 < cap; i++)
     {
         unsigned char c = t->str[id][i];
         if (c == '\n')
         {
-            out[o++] = '\\'; out[o++] = 'n';
+            out[o++] = '\\';
+            out[o++] = 'n';
         }
-        else if (c >= 32 && c < 127) out[o++] = (char)c;
-        else o += (size_t)snprintf(out + o, cap - o, "\\x%02x", c);
+        else if (c >= 32 && c < 127)
+            out[o++] = (char)c;
+        else
+            o += (size_t)snprintf(out + o, cap - o, "\\x%02x", c);
     }
     out[o] = 0;
 }
@@ -227,7 +263,10 @@ static void tok_show(const Tokenizer *t, int id, char *out, size_t cap)
  * occurs in the text (cnt) and its current symbols (sym). */
 typedef struct
 {
-    size_t off; int len; long long cnt; int *sym;
+    size_t off;
+    int len;
+    long long cnt;
+    int *sym;
 } Word;
 
 /* Learn up to max_merges merges from txt (at most BPE_SAMPLE bytes of it) and store them
@@ -237,37 +276,50 @@ typedef struct
 void tok_train(Tokenizer *tk, const unsigned char *txt, size_t n, int max_merges, int verbose)
 {
     tok_free(tk);
-    if (n > BPE_SAMPLE) n = BPE_SAMPLE;
+    if (n > BPE_SAMPLE)
+        n = BPE_SAMPLE;
     if (max_merges <= 0 || n == 0)
     {
-        tok_finalize(tk); return;
+        tok_finalize(tk);
+        return;
     }
     /* tab = open-addressing hash set of distinct chunks (stores word index + 1, 0 = empty) */
     size_t cap = 1 << 14, nw = 0, wcap = 1024;
-    int *tab = calloc(cap, sizeof(int)); Word *w = malloc(wcap * sizeof *w);
-    for (size_t i = 0; i < n; )
-    {                                    /* 1. count distinct chunks */
-        size_t e = chunk_end(txt, n, i); int len = (int)(e - i);
+    int *tab = calloc(cap, sizeof(int));
+    Word *w = malloc(wcap * sizeof *w);
+    for (size_t i = 0; i < n;)
+    { /* 1. count distinct chunks */
+        size_t e = chunk_end(txt, n, i);
+        int len = (int)(e - i);
         size_t s = fnv1a(txt + i, (size_t)len) & (cap - 1);
         while (tab[s])
         {
-            Word *x = &w[tab[s] - 1]; if (x->len == len && !memcmp(txt + x->off, txt + i, (size_t)len)) break; s = (s + 1) & (cap - 1);
+            Word *x = &w[tab[s] - 1];
+            if (x->len == len && !memcmp(txt + x->off, txt + i, (size_t)len))
+                break;
+            s = (s + 1) & (cap - 1);
         }
-        if (tab[s]) w[tab[s] - 1].cnt++;
+        if (tab[s])
+            w[tab[s] - 1].cnt++;
         else
         {
             if (nw == wcap)
             {
-                wcap *= 2; w = realloc(w, wcap * sizeof *w);
+                wcap *= 2;
+                w = realloc(w, wcap * sizeof *w);
             }
-            w[nw] = (Word){ i, len, 1, NULL }; tab[s] = (int)++nw;
+            w[nw] = (Word){i, len, 1, NULL};
+            tab[s] = (int)++nw;
             if (nw * 2 > cap)
-            {                                      /* keep load factor <= 0.5: grow and rehash */
-                cap *= 2; free(tab); tab = calloc(cap, sizeof(int));
+            { /* keep load factor <= 0.5: grow and rehash */
+                cap *= 2;
+                free(tab);
+                tab = calloc(cap, sizeof(int));
                 for (size_t k = 0; k < nw; k++)
                 {
                     size_t s2 = fnv1a(txt + w[k].off, (size_t)w[k].len) & (cap - 1);
-                    while (tab[s2]) s2 = (s2 + 1) & (cap - 1);
+                    while (tab[s2])
+                        s2 = (s2 + 1) & (cap - 1);
                     tab[s2] = (int)k + 1;
                 }
             }
@@ -275,61 +327,79 @@ void tok_train(Tokenizer *tk, const unsigned char *txt, size_t n, int max_merges
         i = e;
     }
     free(tab);
-    size_t tot = 0;                                                  /* 1b. initial symbols = the raw bytes of each word */
+    size_t tot = 0; /* 1b. initial symbols = the raw bytes of each word */
     for (size_t k = 0; k < nw; k++)
     {
         w[k].sym = malloc((size_t)w[k].len * sizeof(int));
-        for (int j = 0; j < w[k].len; j++) w[k].sym[j] = txt[w[k].off + (size_t)j];
+        for (int j = 0; j < w[k].len; j++)
+            w[k].sym[j] = txt[w[k].off + (size_t)j];
         tot += (size_t)w[k].len;
     }
     /* pair-count table: pk = key (empty = ~0), pc = weighted count; size > 2 * total symbols
      * guarantees room for every distinct pair at load factor <= 0.5 */
-    size_t pcap = 1024; while (pcap < 2 * tot + 16) pcap <<= 1;
-    uint64_t *pk = malloc(pcap * sizeof *pk); long long *pc = malloc(pcap * sizeof *pc);
+    size_t pcap = 1024;
+    while (pcap < 2 * tot + 16)
+        pcap <<= 1;
+    uint64_t *pk = malloc(pcap * sizeof *pk);
+    long long *pc = malloc(pcap * sizeof *pc);
     int *ma = malloc((size_t)max_merges * sizeof(int)), *mb = malloc((size_t)max_merges * sizeof(int)), nm = 0;
     for (int m = 0; m < max_merges; m++)
-    {                           /* 2. repeatedly merge the commonest pair */
-        memset(pk, 0xFF, pcap * sizeof *pk);                         /* recount from scratch each round: simple, and fast enough */
-        for (size_t k = 0; k < nw; k++) for (int j = 0; j + 1 < w[k].len; j++)
-        {
-            uint64_t key = pair_key(w[k].sym[j], w[k].sym[j + 1]); size_t s = pair_hash(key) & (pcap - 1);
-            while (pk[s] != ~0ULL && pk[s] != key) s = (s + 1) & (pcap - 1);
-            if (pk[s] == ~0ULL)
+    {                                        /* 2. repeatedly merge the commonest pair */
+        memset(pk, 0xFF, pcap * sizeof *pk); /* recount from scratch each round: simple, and fast enough */
+        for (size_t k = 0; k < nw; k++)
+            for (int j = 0; j + 1 < w[k].len; j++)
             {
-                pk[s] = key; pc[s] = 0;
+                uint64_t key = pair_key(w[k].sym[j], w[k].sym[j + 1]);
+                size_t s = pair_hash(key) & (pcap - 1);
+                while (pk[s] != ~0ULL && pk[s] != key)
+                    s = (s + 1) & (pcap - 1);
+                if (pk[s] == ~0ULL)
+                {
+                    pk[s] = key;
+                    pc[s] = 0;
+                }
+                pc[s] += w[k].cnt; /* a pair in a word seen 50 times counts 50 */
             }
-            pc[s] += w[k].cnt;                                       /* a pair in a word seen 50 times counts 50 */
-        }
         /* best pair = highest count; on equal counts the smaller key (a, then b) wins */
-        uint64_t bk = ~0ULL; long long bc = 0;
+        uint64_t bk = ~0ULL;
+        long long bc = 0;
         for (size_t s = 0; s < pcap; s++)
             if (pk[s] != ~0ULL && (pc[s] > bc || (pc[s] == bc && pk[s] < bk)))
             {
-                bc = pc[s]; bk = pk[s];
+                bc = pc[s];
+                bk = pk[s];
             }
-        if (bc < 2) break;                                           /* nothing left that repeats */
+        if (bc < 2)
+            break; /* nothing left that repeats */
         int a = (int)(bk >> 32), b = (int)(bk & 0xFFFFFFFFu), id = 256 + m;
-        ma[m] = a; mb[m] = b; nm++;
+        ma[m] = a;
+        mb[m] = b;
+        nm++;
         for (size_t k = 0; k < nw; k++)
-        {                            /* replace (a,b) by id, left to right, in place */
+        { /* replace (a,b) by id, left to right, in place */
             int *sy = w[k].sym, L = w[k].len, o = 0;
-            for (int j = 0; j < L; )
+            for (int j = 0; j < L;)
                 if (j + 1 < L && sy[j] == a && sy[j + 1] == b)
                 {
-                    sy[o++] = id; j += 2;
+                    sy[o++] = id;
+                    j += 2;
                 }
-                else sy[o++] = sy[j++];
+                else
+                    sy[o++] = sy[j++];
             w[k].len = o;
         }
     }
     /* hand the merge list to the tokenizer; tok_finalize derives strings and hash table */
     if (nm)
     {
-        tk->nm = nm; tk->ma = ma; tk->mb = mb;
+        tk->nm = nm;
+        tk->ma = ma;
+        tk->mb = mb;
     }
     else
     {
-        free(ma); free(mb);
+        free(ma);
+        free(mb);
     }
     tok_finalize(tk);
     if (verbose)
@@ -339,12 +409,17 @@ void tok_train(Tokenizer *tk, const unsigned char *txt, size_t n, int max_merges
         printf("bpe: first merges:");
         for (int m = 0; m < nm && m < 8; m++)
         {
-            char s[48]; tok_show(tk, 256 + m, s, sizeof s); printf(" \"%s\"", s);
+            char s[48];
+            tok_show(tk, 256 + m, s, sizeof s);
+            printf(" \"%s\"", s);
         }
         printf("\n");
     }
-    for (size_t k = 0; k < nw; k++) free(w[k].sym);
-    free(w); free(pk); free(pc);
+    for (size_t k = 0; k < nw; k++)
+        free(w[k].sym);
+    free(w);
+    free(pk);
+    free(pc);
 }
 
 /* Encode s[0..n) into out (capacity >= n, since a token covers at least one byte). Returns
@@ -352,11 +427,14 @@ void tok_train(Tokenizer *tk, const unsigned char *txt, size_t n, int max_merges
  * back exactly s. */
 size_t tok_encode(const Tokenizer *t, const unsigned char *s, size_t n, int *out)
 {
-    size_t no = 0; int buf[MAXCHUNK];
-    for (size_t i = 0; i < n; )
+    size_t no = 0;
+    int buf[MAXCHUNK];
+    for (size_t i = 0; i < n;)
     {
-        size_t e = chunk_end(s, n, i); int len = (int)(e - i);
-        for (int k = 0; k < len; k++) buf[k] = s[i + (size_t)k];
+        size_t e = chunk_end(s, n, i);
+        int len = (int)(e - i);
+        for (int k = 0; k < len; k++)
+            buf[k] = s[i + (size_t)k];
         /* greedy replay of the training: always do the lowest-rank (= earliest learned) merge
          * that is currently possible; the leftmost one if the same pair occurs several times */
         while (t->nm && len > 1)
@@ -367,14 +445,18 @@ size_t tok_encode(const Tokenizer *t, const unsigned char *s, size_t n, int *out
                 int r = tok_rank(t, buf[k], buf[k + 1]);
                 if (r >= 0 && (best < 0 || r < best))
                 {
-                    best = r; bi = k;
+                    best = r;
+                    bi = k;
                 }
             }
-            if (bi < 0) break;
-            buf[bi] = 256 + best;                                    /* new token id = 256 + rank; close the gap */
-            memmove(buf + bi + 1, buf + bi + 2, (size_t)(len - bi - 2) * sizeof(int)); len--;
+            if (bi < 0)
+                break;
+            buf[bi] = 256 + best; /* new token id = 256 + rank; close the gap */
+            memmove(buf + bi + 1, buf + bi + 2, (size_t)(len - bi - 2) * sizeof(int));
+            len--;
         }
-        for (int k = 0; k < len; k++) out[no++] = buf[k];
+        for (int k = 0; k < len; k++)
+            out[no++] = buf[k];
         i = e;
     }
     return no;

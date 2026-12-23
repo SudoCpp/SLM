@@ -53,7 +53,8 @@
  * Dense: T. Sparse: window + sinks + at most T/stride strided keys, +1 slack, capped at T. */
 int sparse_km(int T, int win, int stride, int sink)
 {
-    if (win <= 0 || win >= T) return T;
+    if (win <= 0 || win >= T)
+        return T;
     int k = win + sink + (stride > 0 ? T / stride : 0) + 1;
     return k < T ? k : T;
 }
@@ -65,19 +66,23 @@ int sparse_keys(int t, int win, int stride, int sink, int *idx)
     /* dense, or the window still covers everything from position 0: all of 0..t */
     if (win <= 0 || t < win)
     {
-        for (int j = 0; j <= t; j++) idx[n++] = j;
+        for (int j = 0; j <= t; j++)
+            idx[n++] = j;
         return n;
     }
-    int lo = t - win + 1;                                      /* the window is [lo, t], lo >= 1 here */
-    for (int j = 0; j < sink && j < lo; j++) idx[n++] = j;     /* sinks below the window */
+    int lo = t - win + 1; /* the window is [lo, t], lo >= 1 here */
+    for (int j = 0; j < sink && j < lo; j++)
+        idx[n++] = j; /* sinks below the window */
     if (stride > 0)
-    {                                          /* t - k*stride, in [sink, lo) */
+    { /* t - k*stride, in [sink, lo) */
         /* k = 1.. counts strides back from t. kmin is the first k that lands left of the window
          * (t - k*stride < lo); kmax the last k that is still >= sink (those < sink are already
          * listed as sinks). Looping k downward makes the indices come out increasing. */
         int kmin = (t - lo) / stride + 1, kmax = t >= sink ? (t - sink) / stride : -1;
-        for (int k = kmax; k >= kmin; k--) idx[n++] = t - k * stride;
+        for (int k = kmax; k >= kmin; k--)
+            idx[n++] = t - k * stride;
     }
-    for (int j = lo; j <= t; j++) idx[n++] = j;
+    for (int j = lo; j <= t; j++)
+        idx[n++] = j;
     return n;
 }

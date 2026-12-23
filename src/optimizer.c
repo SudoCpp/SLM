@@ -24,19 +24,24 @@
  * adamw_step skips it entirely, so frozen weights stay bit-identical and cost no optimizer work. */
 static Range rg(const real *base, const real *p, size_t len, real lm, int rows, int cols)
 {
-    return (Range){ (size_t)(p - base), len, lm, rows, cols };
+    return (Range){(size_t)(p - base), len, lm, rows, cols};
 }
 
 int trainable_ranges(Model *M, int ft, int n_act, int train_emb, Range *r)
 {
-    int n = 0; const Config *c = &M->c; const real *base = M->params; size_t C = (size_t)c->C;
+    int n = 0;
+    const Config *c = &M->c;
+    const real *base = M->params;
+    size_t C = (size_t)c->C;
     /* layer-wise learning rates: the top layer (n_act-1) and the final layernorm use the full lr, every layer
      * below multiplies by layer_decay once more, the embedding matrix is treated as layer "-1" */
-    if (train_emb) r[n++] = rg(base, M->P.wte, (size_t)c->V * C, (real)pow(topt.layer_decay, n_act), 0, 0);
+    if (train_emb)
+        r[n++] = rg(base, M->P.wte, (size_t)c->V * C, (real)pow(topt.layer_decay, n_act), 0, 0);
     for (int l = ft; l < n_act; l++)
     {
         real lm = (real)pow(topt.layer_decay, n_act - 1 - l);
-        if (!M->optim) r[n++] = rg(base, M->P.l[l].ln1w, layer_size(c), lm, 0, 0);       /* AdamW: the whole layer is one range */
+        if (!M->optim)
+            r[n++] = rg(base, M->P.l[l].ln1w, layer_size(c), lm, 0, 0); /* AdamW: the whole layer is one range */
         else
         {
             /* Muon: the four weight matrices get their own ranges (they are updated as matrices); everything
@@ -71,29 +76,35 @@ int trainable_ranges(Model *M, int ft, int n_act, int train_emb, Range *r)
  * Frobenius norm so that all singular values start <= 1, and the matrix is turned so that it has fewer rows
  * than columns (then A is the small side).
  * Only the hidden 2-D weight matrices use Muon. Embeddings, layernorm gains and biases stay on AdamW. */
-static void mm(real *Cm, const real *A, const real *B, int m, int k, int n)      /* Cm(m x n) = A(m x k) * B(k x n) */
+static void mm(real *Cm, const real *A, const real *B, int m, int k, int n) /* Cm(m x n) = A(m x k) * B(k x n) */
 {
-    #pragma omp parallel for
+#pragma omp parallel for
     for (int i = 0; i < m; i++)
     {
         real *ci = Cm + (size_t)i * n;
-        for (int j = 0; j < n; j++) ci[j] = 0;
+        for (int j = 0; j < n; j++)
+            ci[j] = 0;
         for (int p = 0; p < k; p++)
         {
-            real a = A[(size_t)i * k + p]; const real *bp = B + (size_t)p * n;
-            for (int j = 0; j < n; j++) ci[j] += a * bp[j];
+            real a = A[(size_t)i * k + p];
+            const real *bp = B + (size_t)p * n;
+            for (int j = 0; j < n; j++)
+                ci[j] += a * bp[j];
         }
     }
 }
-static void mmt(real *A, const real *X, int m, int n)                           /* A(m x m) = X(m x n) * X^T */
+static void mmt(real *A, const real *X, int m, int n) /* A(m x m) = X(m x n) * X^T */
 {
-    #pragma omp parallel for
-    for (int i = 0; i < m; i++) for (int j = 0; j < m; j++)
-    {
-        real s = 0; const real *xi = X + (size_t)i * n, *xj = X + (size_t)j * n;
-        for (int p = 0; p < n; p++) s += xi[p] * xj[p];
-        A[(size_t)i * m + j] = s;
-    }
+#pragma omp parallel for
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < m; j++)
+        {
+            real s = 0;
+            const real *xi = X + (size_t)i * n, *xj = X + (size_t)j * n;
+            for (int p = 0; p < n; p++)
+                s += xi[p] * xj[p];
+            A[(size_t)i * m + j] = s;
+        }
 }
 /* In place: X (rows x cols, row-major) -> approximately U V^T. */
 void muon_orthogonalize(real *X, int rows, int cols)
@@ -102,28 +113,40 @@ void muon_orthogonalize(real *X, int rows, int cols)
     real *Y = malloc((size_t)m * n * sizeof(real)), *A = malloc((size_t)m * m * sizeof(real));
     real *B = malloc((size_t)m * m * sizeof(real)), *Tm = malloc((size_t)m * n * sizeof(real));
     double sq = 0;
-    for (int i = 0; i < m; i++) for (int j = 0; j < n; j++)
-    {
-        real v = tr ? X[(size_t)j * cols + i] : X[(size_t)i * cols + j];            /* Y = X, or X transposed */
-        Y[(size_t)i * n + j] = v; sq += (double)v * v;
-    }
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < n; j++)
+        {
+            real v = tr ? X[(size_t)j * cols + i] : X[(size_t)i * cols + j]; /* Y = X, or X transposed */
+            Y[(size_t)i * n + j] = v;
+            sq += (double)v * v;
+        }
     real inv = (real)(1.0 / (sqrt(sq) + 1e-7));
-    for (size_t i = 0; i < (size_t)m * n; i++) Y[i] *= inv;
+    for (size_t i = 0; i < (size_t)m * n; i++)
+        Y[i] *= inv;
     const real a = (real)3.4445, b = (real)-4.7750, c = (real)2.0315;
     for (int it = 0; it < 5; it++)
     {
-        mmt(A, Y, m, n);                                                            /* A = Y Y^T */
-        mm(B, A, A, m, m, m);                                                       /* A^2 */
-        for (size_t i = 0; i < (size_t)m * m; i++) B[i] = b * A[i] + c * B[i];      /* b A + c A^2 */
-        mm(Tm, B, Y, m, m, n);                                                      /* (b A + c A^2) Y */
-        for (size_t i = 0; i < (size_t)m * n; i++) Y[i] = a * Y[i] + Tm[i];
+        mmt(A, Y, m, n);      /* A = Y Y^T */
+        mm(B, A, A, m, m, m); /* A^2 */
+        for (size_t i = 0; i < (size_t)m * m; i++)
+            B[i] = b * A[i] + c * B[i]; /* b A + c A^2 */
+        mm(Tm, B, Y, m, m, n);          /* (b A + c A^2) Y */
+        for (size_t i = 0; i < (size_t)m * n; i++)
+            Y[i] = a * Y[i] + Tm[i];
     }
-    for (int i = 0; i < m; i++) for (int j = 0; j < n; j++)
-    {
-        real v = Y[(size_t)i * n + j];
-        if (tr) X[(size_t)j * cols + i] = v; else X[(size_t)i * cols + j] = v;
-    }
-    free(Y); free(A); free(B); free(Tm);
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < n; j++)
+        {
+            real v = Y[(size_t)i * n + j];
+            if (tr)
+                X[(size_t)j * cols + i] = v;
+            else
+                X[(size_t)i * cols + j] = v;
+        }
+    free(Y);
+    free(A);
+    free(B);
+    free(Tm);
 }
 /* One Muon update of the matrix in range r. M->m holds the momentum buffer (M->v is not used).
  *   buf = mu buf + g;   u = g + mu buf  (Nesterov);   u <- orthogonalize(u);
@@ -133,16 +156,19 @@ void muon_orthogonalize(real *X, int rows, int cols)
  * works for Muon and AdamW and the layers on AdamW and on Muon train at a comparable speed. */
 static void muon_matrix(Model *M, const Range *r, real lrk, real wd, real coef)
 {
-    const real mu = (real)0.95; size_t n = r->len;
+    const real mu = (real)0.95;
+    size_t n = r->len;
     real *u = malloc(n * sizeof(real));
     for (size_t i = 0; i < n; i++)
     {
         real g = M->grads[r->off + i] * coef;
-        M->m[r->off + i] = mu * M->m[r->off + i] + g; u[i] = g + mu * M->m[r->off + i];
+        M->m[r->off + i] = mu * M->m[r->off + i] + g;
+        u[i] = g + mu * M->m[r->off + i];
     }
     muon_orthogonalize(u, r->rows, r->cols);
     real scale = (real)0.2 * sqrt((real)(r->rows > r->cols ? r->rows : r->cols));
-    for (size_t i = 0; i < n; i++) M->params[r->off + i] -= lrk * (scale * u[i] + wd * M->params[r->off + i]);
+    for (size_t i = 0; i < n; i++)
+        M->params[r->off + i] -= lrk * (scale * u[i] + wd * M->params[r->off + i]);
     free(u);
 }
 
@@ -163,27 +189,40 @@ static void muon_matrix(Model *M, const Range *r, real lrk, real wd, real coef)
  * Each range carries its own lr multiplier (Range.lrmul): that is how layer-wise learning rates work.
  * Ranges with rows > 0 are weight matrices of a Muon model and take the Muon update above instead. */
 /* Measurements for the training log: the gradient norm of the latest step, and how often clipping was active since the last print. */
-double opt_gnorm, opt_gmax; long opt_clipped, opt_steps;
+double opt_gnorm, opt_gmax;
+long opt_clipped, opt_steps;
 void adamw_step(Model *M, const Range *r, int nr, real lr, int t, real wd, real clip)
 {
-    double sq = 0;                       /* sum of g^2 over trainable params, in double for accuracy */
-    for (int k = 0; k < nr; k++) for (size_t i = 0; i < r[k].len; i++)
-    {
-        double g = M->grads[r[k].off + i]; sq += g * g;
-    }
+    double sq = 0; /* sum of g^2 over trainable params, in double for accuracy */
+    for (int k = 0; k < nr; k++)
+        for (size_t i = 0; i < r[k].len; i++)
+        {
+            double g = M->grads[r[k].off + i];
+            sq += g * g;
+        }
     real norm = sqrt((real)sq), coef = (clip > 0 && norm > clip) ? clip / norm : 1;
-    opt_gnorm = (double)norm; if (opt_gnorm > opt_gmax) opt_gmax = opt_gnorm; opt_steps++; opt_clipped += coef < 1;
+    opt_gnorm = (double)norm;
+    if (opt_gnorm > opt_gmax)
+        opt_gmax = opt_gnorm;
+    opt_steps++;
+    opt_clipped += coef < 1;
     /* b1: momentum horizon ~10 steps; b2: second-moment horizon ~20 steps (short, suits small runs) */
     const real b1 = 0.9, b2 = 0.95, eps = 1e-8;
     real c1 = 1 - pow(b1, t), c2 = 1 - pow(b2, t);
     for (int k = 0; k < nr; k++)
     {
-        real lrk = lr * r[k].lrmul;                          /* this slice's own learning rate (layer-wise lr) */
-        if (r[k].rows) { muon_matrix(M, &r[k], lrk, wd, coef); continue; }   /* a weight matrix under Muon */
+        real lrk = lr * r[k].lrmul; /* this slice's own learning rate (layer-wise lr) */
+        if (r[k].rows)
+        {
+            muon_matrix(M, &r[k], lrk, wd, coef);
+            continue;
+        } /* a weight matrix under Muon */
         for (size_t i = 0; i < r[k].len; i++)
         {
-            size_t j = r[k].off + i; real g = M->grads[j] * coef;
-            M->m[j] = b1 * M->m[j] + (1 - b1) * g; M->v[j] = b2 * M->v[j] + (1 - b2) * g * g;
+            size_t j = r[k].off + i;
+            real g = M->grads[j] * coef;
+            M->m[j] = b1 * M->m[j] + (1 - b1) * g;
+            M->v[j] = b2 * M->v[j] + (1 - b2) * g * g;
             M->params[j] -= lrk * ((M->m[j] / c1) / (sqrt(M->v[j] / c2) + eps) + wd * M->params[j]);
         }
     }

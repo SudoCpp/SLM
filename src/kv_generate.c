@@ -57,7 +57,7 @@
  * Also in this file: a streaming UTF-8 output filter and the interactive chat loop.
  */
 #include "sgpt.h"
-#include "blas_helpers.h"   /* optional CBLAS path, built only with -DHAVE_BLAS */
+#include "blas_helpers.h" /* optional CBLAS path, built only with -DHAVE_BLAS */
 
 /* ------------------------------------------------------------------ KV cache + one-position decoding */
 /* Layer norm of a single row (same arithmetic as layernorm_forward, so the cache path matches
@@ -65,11 +65,14 @@
 static void ln_row(real *out, const real *x, const real *w, const real *b, int C)
 {
     real m = 0, v = 0;
-    for (int i = 0; i < C; i++) m += x[i];
+    for (int i = 0; i < C; i++)
+        m += x[i];
     m /= C;
-    for (int i = 0; i < C; i++) v += (x[i] - m) * (x[i] - m);
+    for (int i = 0; i < C; i++)
+        v += (x[i] - m) * (x[i] - m);
     real s = 1 / sqrt(v / C + (real)1e-5);
-    for (int i = 0; i < C; i++) out[i] = (x[i] - m) * s * w[i] + (b ? b[i] : 0);
+    for (int i = 0; i < C; i++)
+        out[i] = (x[i] - m) * s * w[i] + (b ? b[i] : 0);
 }
 /* o = W x + bias for ONE row. W is [Co][Ci] row-major, so output j is a dot product of x with
  * a contiguous row of W. Parallel over outputs (a 1-row matmul has no rows to split); the
@@ -79,7 +82,8 @@ static void matvec(real *o, const real *x, const real *W, const real *bias, int 
 #ifdef HAVE_BLAS
     if (bias)
     {
-        for (int j = 0; j < Co; j++) o[j] = bias[j];
+        for (int j = 0; j < Co; j++)
+            o[j] = bias[j];
         sgpt_gemv(CblasNoTrans, Co, Ci, (real)1.0, W, Ci, x, 1, (real)1.0, o, 1);
     }
     else
@@ -87,12 +91,14 @@ static void matvec(real *o, const real *x, const real *W, const real *bias, int 
         sgpt_gemv(CblasNoTrans, Co, Ci, (real)1.0, W, Ci, x, 1, (real)0.0, o, 1);
     }
 #else
-    #pragma omp parallel for if((size_t)Ci * Co > 65536)
+#pragma omp parallel for if ((size_t)Ci * Co > 65536)
     for (int j = 0; j < Co; j++)
     {
-        const real *w = W + (size_t)j * Ci; real s = bias ? bias[j] : 0;
-        #pragma omp simd reduction(+:s)
-        for (int i = 0; i < Ci; i++) s += x[i] * w[i];
+        const real *w = W + (size_t)j * Ci;
+        real s = bias ? bias[j] : 0;
+#pragma omp simd reduction(+ : s)
+        for (int i = 0; i < Ci; i++)
+            s += x[i] * w[i];
         o[j] = s;
     }
 #endif
@@ -101,19 +107,39 @@ static void matvec(real *o, const real *x, const real *W, const real *bias, int 
 /* Allocate an empty cache (n = 0) plus the per-step scratch buffers, sized from the model config. */
 void kv_init(KVCache *kc, const Model *M)
 {
-    const Config *c = &M->c; size_t C = (size_t)c->C;
-    memset(kc, 0, sizeof *kc); kc->T = c->T;
-    kc->k = calloc((size_t)c->L * c->T * C, sizeof(real)); kc->v = calloc((size_t)c->L * c->T * C, sizeof(real));
-    kc->tok = calloc((size_t)c->T, sizeof(int)); kc->idx = calloc((size_t)c->T, sizeof(int));
-    kc->x = calloc(C, sizeof(real)); kc->h = calloc(C, sizeof(real)); kc->qkv = calloc(3 * C, sizeof(real));
-    kc->y = calloc(C, sizeof(real)); kc->hid = calloc(4 * C, sizeof(real)); kc->hidg = calloc(4 * C, sizeof(real));
-    kc->sc = calloc((size_t)c->T, sizeof(real)); kc->logits = calloc((size_t)c->V, sizeof(real));
+    const Config *c = &M->c;
+    size_t C = (size_t)c->C;
+    memset(kc, 0, sizeof *kc);
+    kc->T = c->T;
+    kc->k = calloc((size_t)c->L * c->T * C, sizeof(real));
+    kc->v = calloc((size_t)c->L * c->T * C, sizeof(real));
+    kc->tok = calloc((size_t)c->T, sizeof(int));
+    kc->idx = calloc((size_t)c->T, sizeof(int));
+    kc->x = calloc(C, sizeof(real));
+    kc->h = calloc(C, sizeof(real));
+    kc->qkv = calloc(3 * C, sizeof(real));
+    kc->y = calloc(C, sizeof(real));
+    kc->hid = calloc(4 * C, sizeof(real));
+    kc->hidg = calloc(4 * C, sizeof(real));
+    kc->sc = calloc((size_t)c->T, sizeof(real));
+    kc->logits = calloc((size_t)c->V, sizeof(real));
 }
 /* Release everything kv_init allocated. */
 void kv_free(KVCache *kc)
 {
-    free(kc->k); free(kc->v); free(kc->tok); free(kc->idx); free(kc->x); free(kc->h); free(kc->qkv);
-    free(kc->y); free(kc->hid); free(kc->hidg); free(kc->sc); free(kc->logits); memset(kc, 0, sizeof *kc);
+    free(kc->k);
+    free(kc->v);
+    free(kc->tok);
+    free(kc->idx);
+    free(kc->x);
+    free(kc->h);
+    free(kc->qkv);
+    free(kc->y);
+    free(kc->hid);
+    free(kc->hidg);
+    free(kc->sc);
+    free(kc->logits);
+    memset(kc, 0, sizeof *kc);
 }
 
 /* Run ONE token through all layers at position kc->n (must be < T). Keys/values of the earlier
@@ -122,7 +148,8 @@ void kv_free(KVCache *kc)
  * single product), used when we only need to fill the cache, e.g. for prompt tokens. */
 static void kv_step(const Model *M, KVCache *kc, int token, int want_logits)
 {
-    const Config *c = &M->c; const Ptrs *P = &M->P;
+    const Config *c = &M->c;
+    const Ptrs *P = &M->P;
     int C = c->C, NH = c->NH, hs = C / NH, h2 = hs / 2, V = c->V, T = c->T, pos = kc->n;
     real scale = 1 / sqrt((real)hs);
     /* residual stream x starts as the token embedding (no learned position vector: RoPE handles position) */
@@ -147,42 +174,54 @@ static void kv_step(const Model *M, KVCache *kc, int token, int want_logits)
         for (int h = 0; h < NH; h++)
         {
             /* per head: scores = q.k/sqrt(hs), numerically stable softmax (subtract max), then weighted sum of v */
-            const real *q = kc->qkv + h * hs; real mx = -1e30, sum = 0;
+            const real *q = kc->qkv + h * hs;
+            real mx = -1e30, sum = 0;
             for (int ci = 0; ci < n; ci++)
             {
-                const real *k = kl + (size_t)kc->idx[ci] * C + h * hs; real s = 0;
-                for (int i = 0; i < hs; i++) s += q[i] * k[i];
-                kc->sc[ci] = s * scale; if (kc->sc[ci] > mx) mx = kc->sc[ci];
+                const real *k = kl + (size_t)kc->idx[ci] * C + h * hs;
+                real s = 0;
+                for (int i = 0; i < hs; i++)
+                    s += q[i] * k[i];
+                kc->sc[ci] = s * scale;
+                if (kc->sc[ci] > mx)
+                    mx = kc->sc[ci];
             }
             for (int ci = 0; ci < n; ci++)
             {
-                kc->sc[ci] = exp(kc->sc[ci] - mx); sum += kc->sc[ci];
+                kc->sc[ci] = exp(kc->sc[ci] - mx);
+                sum += kc->sc[ci];
             }
-            for (int ci = 0; ci < n; ci++) kc->sc[ci] /= sum;
+            for (int ci = 0; ci < n; ci++)
+                kc->sc[ci] /= sum;
             real *o = kc->y + h * hs;
-            for (int i = 0; i < hs; i++) o[i] = 0;
+            for (int i = 0; i < hs; i++)
+                o[i] = 0;
             for (int ci = 0; ci < n; ci++)
             {
                 const real *v = vl + (size_t)kc->idx[ci] * C + h * hs;
-                for (int i = 0; i < hs; i++) o[i] += kc->sc[ci] * v[i];
+                for (int i = 0; i < hs; i++)
+                    o[i] += kc->sc[ci] * v[i];
             }
         }
         /* output projection of the concatenated heads, added back to the residual stream */
         matvec(kc->h, kc->y, P->l[l].apw, P->l[l].apb, C, C);
-        for (int i = 0; i < C; i++) kc->x[i] += kc->h[i];
+        for (int i = 0; i < C; i++)
+            kc->x[i] += kc->h[i];
         /* ---- MLP block: x += fp(act(fc(ln2(x)))), hidden width 4C, per-unit activation ---- */
         ln_row(kc->h, kc->x, P->l[l].ln2w, P->l[l].ln2b, C);
         matvec(kc->hid, kc->h, P->l[l].fcw, P->l[l].fcb, C, 4 * C);
         act_forward(kc->hidg, kc->hid, 1, 4 * C, M->act);
         matvec(kc->h, kc->hidg, P->l[l].fpw, P->l[l].fpb, 4 * C, C);
-        for (int i = 0; i < C; i++) kc->x[i] += kc->h[i];
+        for (int i = 0; i < C; i++)
+            kc->x[i] += kc->h[i];
     }
     if (want_logits)
-    {   /* logits[v] = h . wte[v]: the output layer shares the embedding matrix */
+    { /* logits[v] = h . wte[v]: the output layer shares the embedding matrix */
         ln_row(kc->h, kc->x, P->lnfw, P->lnfb, C);
         matvec(kc->logits, kc->h, P->wte, NULL, C, V);
     }
-    kc->tok[pos] = token; kc->n++;   /* remember the token so a rebase can replay it */
+    kc->tok[pos] = token;
+    kc->n++; /* remember the token so a rebase can replay it */
 }
 /* Append a token. If the cache is full, drop the oldest half and re-encode the rest from
  * position 0 first, so positions and contexts always look like they did in training. */
@@ -191,11 +230,14 @@ void kv_push(const Model *M, KVCache *kc, int token, int want_logits)
     if (kc->n >= kc->T)
     {
         /* rebase: the newest half is copied out, the cache is emptied, and the kept tokens are replayed at positions 0..keep-1 */
-        int keep = kc->T / 2; if (keep < 1) keep = 1;
+        int keep = kc->T / 2;
+        if (keep < 1)
+            keep = 1;
         int *tmp = malloc((size_t)keep * sizeof(int));
         memcpy(tmp, kc->tok + (kc->T - keep), (size_t)keep * sizeof(int));
         kc->n = 0;
-        for (int i = 0; i < keep; i++) kv_step(M, kc, tmp[i], 0);
+        for (int i = 0; i < keep; i++)
+            kv_step(M, kc, tmp[i], 0);
         free(tmp);
     }
     kv_step(M, kc, token, want_logits);
@@ -208,51 +250,79 @@ void kv_push(const Model *M, KVCache *kc, int token, int want_logits)
  * continuation bytes are still missing. A sequence is printed only when complete and valid. */
 typedef struct
 {
-    unsigned char b[4]; int have, need; unsigned char lo, hi;
-} U8Out;   /* lo..hi: allowed range of the next byte */
+    unsigned char b[4];
+    int have, need;
+    unsigned char lo, hi;
+} U8Out; /* lo..hi: allowed range of the next byte */
 static void u8_put(U8Out *u, unsigned char c)
 {
     if (u->need)
     {
         if (c >= u->lo && c <= u->hi)
         {
-            u->b[u->have++] = c; u->lo = 0x80; u->hi = 0xBF;
+            u->b[u->have++] = c;
+            u->lo = 0x80;
+            u->hi = 0xBF;
             if (--u->need == 0)
             {
-                fwrite(u->b, 1, (size_t)u->have, stdout); u->have = 0;
+                fwrite(u->b, 1, (size_t)u->have, stdout);
+                u->have = 0;
             }
             return;
         }
-        putchar('?'); u->need = 0; u->have = 0;                    /* broken sequence; c is handled fresh below */
+        putchar('?');
+        u->need = 0;
+        u->have = 0; /* broken sequence; c is handled fresh below */
     }
-    if (c == '\n' || c == '\t' || (c >= 32 && c < 127)) putchar(c);
+    if (c == '\n' || c == '\t' || (c >= 32 && c < 127))
+        putchar(c);
     else if (c >= 0xC2 && c <= 0xF4)
     {
-        u->b[0] = c; u->have = 1; u->need = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
-        u->lo = 0x80; u->hi = 0xBF;                                /* Unicode rules for the 2nd byte: no overlongs, surrogates or > U+10FFFF */
-        if (c == 0xE0) u->lo = 0xA0;
-        else if (c == 0xED) u->hi = 0x9F;
-        else if (c == 0xF0) u->lo = 0x90;
-        else if (c == 0xF4) u->hi = 0x8F;
+        u->b[0] = c;
+        u->have = 1;
+        u->need = c >= 0xF0 ? 3 : c >= 0xE0 ? 2
+                                            : 1;
+        u->lo = 0x80;
+        u->hi = 0xBF; /* Unicode rules for the 2nd byte: no overlongs, surrogates or > U+10FFFF */
+        if (c == 0xE0)
+            u->lo = 0xA0;
+        else if (c == 0xED)
+            u->hi = 0x9F;
+        else if (c == 0xF0)
+            u->lo = 0x90;
+        else if (c == 0xF4)
+            u->hi = 0x8F;
     }
-    else putchar('?');
+    else
+        putchar('?');
 }
 /* End of output: a half-finished sequence is shown as a single "?". */
 static void u8_flush(U8Out *u)
 {
-    if (u->need) putchar('?');
-    u->need = 0; u->have = 0;
+    if (u->need)
+        putchar('?');
+    u->need = 0;
+    u->have = 0;
 }
 
 /* Where generated text goes: through the UTF-8 filter to the screen, and also collected into a string. */
-typedef struct { U8Out u8; char *text; size_t n, cap; } Sink;
+typedef struct
+{
+    U8Out u8;
+    char *text;
+    size_t n, cap;
+} Sink;
 
 static void sink_put(Sink *s, const unsigned char *p, size_t n)
 {
     for (size_t i = 0; i < n; i++)
     {
         u8_put(&s->u8, p[i]);
-        if (s->n + 1 >= s->cap) { s->cap = s->cap ? s->cap * 2 : 256; s->text = realloc(s->text, s->cap); }
+        if (s->n + 1 >= s->cap)
+        {
+            s->cap = s->cap ? s->cap * 2 : 256;
+            s->text = realloc(s->text, s->cap);
+        }
         s->text[s->n++] = (char)p[i];
     }
 }
@@ -269,36 +339,53 @@ static void sink_put(Sink *s, const unsigned char *p, size_t n)
  * Returns the generated text as a malloc'ed string (the caller frees it). */
 char *generate_ex(Model *M, const char *prompt, int n_tokens, double temp, int echo, const char *const *stops)
 {
-    if (!M->tok.slen) tok_finalize(&M->tok);          /* a model never trained has no merges yet: plain bytes */
-    int T = M->c.T, V = M->c.V, nvalid = 256 + M->tok.nm; if (nvalid > V) nvalid = V;
-    size_t plen = strlen(prompt); if (plen == 0)
+    if (!M->tok.slen)
+        tok_finalize(&M->tok); /* a model never trained has no merges yet: plain bytes */
+    int T = M->c.T, V = M->c.V, nvalid = 256 + M->tok.nm;
+    if (nvalid > V)
+        nvalid = V;
+    size_t plen = strlen(prompt);
+    if (plen == 0)
     {
-        prompt = " "; plen = 1;
+        prompt = " ";
+        plen = 1;
     }
     int *pt = malloc((plen + 1) * sizeof(int));
     int np = (int)tok_encode(&M->tok, (const unsigned char *)prompt, plen, pt);
-    KVCache kc; kv_init(&kc, M);
+    KVCache kc;
+    kv_init(&kc, M);
     real *pr = malloc((size_t)nvalid * sizeof(real));
-    Sink sink; memset(&sink, 0, sizeof sink);
-    unsigned char pend[1024]; size_t npend = 0; int finished = 0;       /* text produced but not shown yet */
-    if (echo) printf("%s", prompt);
+    Sink sink;
+    memset(&sink, 0, sizeof sink);
+    unsigned char pend[1024];
+    size_t npend = 0;
+    int finished = 0; /* text produced but not shown yet */
+    if (echo)
+        printf("%s", prompt);
     /* feed the prompt (only its last T tokens if it is longer); logits are needed just after the final one */
-    for (int i = np > T ? np - T : 0; i < np; i++) kv_push(M, &kc, pt[i], i == np - 1);
+    for (int i = np > T ? np - T : 0; i < np; i++)
+        kv_push(M, &kc, pt[i], i == np - 1);
     for (int k = 0; k < n_tokens && !finished; k++)
     {
-        const real *x = kc.logits; int pick = 0;
+        const real *x = kc.logits;
+        int pick = 0;
         if (temp <= 0.0)
-        {   /* greedy: the single most likely token */
-            for (int i = 1; i < nvalid; i++) if (x[i] > x[pick]) pick = i;
+        { /* greedy: the single most likely token */
+            for (int i = 1; i < nvalid; i++)
+                if (x[i] > x[pick])
+                    pick = i;
         }
         else
         {
             /* softmax with temperature: exp((logit - max)/temp); subtracting the max avoids overflow and does not change the result */
             real mx = x[0], sum = 0;
-            for (int i = 1; i < nvalid; i++) if (x[i] > mx) mx = x[i];       /* ids without a string are never picked */
+            for (int i = 1; i < nvalid; i++)
+                if (x[i] > mx)
+                    mx = x[i]; /* ids without a string are never picked */
             for (int i = 0; i < nvalid; i++)
             {
-                pr[i] = exp((x[i] - mx) / (real)temp); sum += pr[i];
+                pr[i] = exp((x[i] - mx) / (real)temp);
+                sum += pr[i];
             }
             /* inverse-CDF sampling: draw u in [0,sum) and take the first id whose running total reaches it */
             if (!isfinite((double)sum))
@@ -306,19 +393,27 @@ char *generate_ex(Model *M, const char *prompt, int n_tokens, double temp, int e
                 fprintf(stderr, "\ngeneration stopped: the model produced non-finite scores (did training diverge?)\n");
                 break;
             }
-            double u = rnd_uniform() * sum, acc = 0; pick = nvalid - 1;
+            double u = rnd_uniform() * sum, acc = 0;
+            pick = nvalid - 1;
             for (int i = 0; i < nvalid; i++)
             {
-                acc += pr[i]; if (acc >= u)
+                acc += pr[i];
+                if (acc >= u)
                 {
-                    pick = i; break;
+                    pick = i;
+                    break;
                 }
             }
         }
         /* a token is a byte string: add it to the pending text, then decide how much of that is safe to show */
         size_t sl = (size_t)M->tok.slen[pick];
-        if (npend + sl > sizeof pend) { sink_put(&sink, pend, npend); npend = 0; }
-        memcpy(pend + npend, M->tok.str[pick], sl); npend += sl;
+        if (npend + sl > sizeof pend)
+        {
+            sink_put(&sink, pend, npend);
+            npend = 0;
+        }
+        memcpy(pend + npend, M->tok.str[pick], sl);
+        npend += sl;
         size_t show = npend;
         if (stops)
         {
@@ -326,22 +421,50 @@ char *generate_ex(Model *M, const char *prompt, int n_tokens, double temp, int e
             for (int s = 0; stops[s]; s++)
             {
                 size_t ls = strlen(stops[s]);
-                for (size_t i = 0; i + ls <= npend; i++)                  /* the stop string appears in full */
-                    if (!memcmp(pend + i, stops[s], ls)) { if (i < cut) cut = i; break; }
-                for (size_t kk = ls - 1 < npend ? ls - 1 : npend; kk > 0; kk--)   /* the end of the text might be its beginning */
-                    if (!memcmp(pend + npend - kk, stops[s], kk)) { if (kk > hold) hold = kk; break; }
+                for (size_t i = 0; i + ls <= npend; i++) /* the stop string appears in full */
+                    if (!memcmp(pend + i, stops[s], ls))
+                    {
+                        if (i < cut)
+                            cut = i;
+                        break;
+                    }
+                for (size_t kk = ls - 1 < npend ? ls - 1 : npend; kk > 0; kk--) /* the end of the text might be its beginning */
+                    if (!memcmp(pend + npend - kk, stops[s], kk))
+                    {
+                        if (kk > hold)
+                            hold = kk;
+                        break;
+                    }
             }
-            if (cut != (size_t)-1) { show = cut; finished = 1; }
-            else show = npend - hold;
+            if (cut != (size_t)-1)
+            {
+                show = cut;
+                finished = 1;
+            }
+            else
+                show = npend - hold;
         }
         sink_put(&sink, pend, show);
-        if (finished) npend = 0; else { memmove(pend, pend + show, npend - show); npend -= show; }
+        if (finished)
+            npend = 0;
+        else
+        {
+            memmove(pend, pend + show, npend - show);
+            npend -= show;
+        }
         fflush(stdout);
-        if (k + 1 < n_tokens && !finished) kv_push(M, &kc, pick, 1);
+        if (k + 1 < n_tokens && !finished)
+            kv_push(M, &kc, pick, 1);
     }
-    if (!finished) sink_put(&sink, pend, npend);                          /* the held-back tail never became a stop string */
-    u8_flush(&sink.u8); fflush(stdout); kv_free(&kc); free(pr); free(pt);
-    if (!sink.text) sink.text = malloc(1);
+    if (!finished)
+        sink_put(&sink, pend, npend); /* the held-back tail never became a stop string */
+    u8_flush(&sink.u8);
+    fflush(stdout);
+    kv_free(&kc);
+    free(pr);
+    free(pt);
+    if (!sink.text)
+        sink.text = malloc(1);
     sink.text[sink.n] = 0;
     return sink.text;
 }
@@ -362,32 +485,54 @@ void generate(Model *M, const char *prompt, int n_tokens, double temp, int echo)
  * the last T tokens, so the oldest whole turns are dropped to keep it within about the context length. */
 void talk_turn(Model *M, char **hist, const char *user, int n_tokens, double temp)
 {
-    static const char *const stops[] = { "\nUser:", "\n\n", NULL };
-    if (!*hist) *hist = strdup("");
+    static const char *const stops[] = {"\nUser:", "\n\n", NULL};
+    if (!*hist)
+        *hist = strdup("");
     /* FACTS (facts.c): look up the facts this question (or the previous user line) needs and put them at the TOP of the prompt.
      * They are not stored in the history: they are looked up again for every turn, so a changed fact applies immediately. */
     char fh[300] = "", prevq[256] = "";
     if (facts_enabled())
     {
-        const char *p = NULL; for (const char *q = *hist; (q = strstr(q, "User:")); q += 5) p = q;
-        if (p) { p += 5; size_t l = strcspn(p, "\n"); if (l > sizeof prevq - 1) l = sizeof prevq - 1; memcpy(prevq, p, l); prevq[l] = 0; }
-        if (facts_select(user, prevq, fh, sizeof fh)) printf("  [facts: %.*s]\n", (int)strcspn(fh + 7, "\n"), fh + 7);
+        const char *p = NULL;
+        for (const char *q = *hist; (q = strstr(q, "User:")); q += 5)
+            p = q;
+        if (p)
+        {
+            p += 5;
+            size_t l = strcspn(p, "\n");
+            if (l > sizeof prevq - 1)
+                l = sizeof prevq - 1;
+            memcpy(prevq, p, l);
+            prevq[l] = 0;
+        }
+        if (facts_select(user, prevq, fh, sizeof fh))
+            printf("  [facts: %.*s]\n", (int)strcspn(fh + 7, "\n"), fh + 7);
     }
     size_t n = strlen(*hist), need = n + strlen(user) + 32;
     *hist = realloc(*hist, need);
     snprintf(*hist + n, need - n, "User: %s\nAssistant:", user);
-    size_t limit = 2 * (size_t)M->c.T; limit = limit > strlen(fh) + 64 ? limit - strlen(fh) : 64;      /* the facts line uses up part of the context */
-    while (strlen(*hist) > limit)                            /* roughly 2.2 bytes per token */
+    size_t limit = 2 * (size_t)M->c.T;
+    limit = limit > strlen(fh) + 64 ? limit - strlen(fh) : 64; /* the facts line uses up part of the context */
+    while (strlen(*hist) > limit)                              /* roughly 2.2 bytes per token */
     {
-        char *p = strstr(*hist + 1, "\nUser:"); if (!p) break;
+        char *p = strstr(*hist + 1, "\nUser:");
+        if (!p)
+            break;
         memmove(*hist, p + 1, strlen(p + 1) + 1);
     }
-    printf("Assistant:"); fflush(stdout);
-    char *prompt = malloc(strlen(fh) + strlen(*hist) + 1); strcpy(prompt, fh); strcat(prompt, *hist);
-    char *reply = generate_ex(M, prompt, n_tokens, temp, 0, stops); free(prompt);
+    printf("Assistant:");
+    fflush(stdout);
+    char *prompt = malloc(strlen(fh) + strlen(*hist) + 1);
+    strcpy(prompt, fh);
+    strcat(prompt, *hist);
+    char *reply = generate_ex(M, prompt, n_tokens, temp, 0, stops);
+    free(prompt);
     printf("\n");
-    size_t rl = strlen(reply); while (rl && isspace((unsigned char)reply[rl - 1])) reply[--rl] = 0;
-    n = strlen(*hist); need = n + rl + 4;
+    size_t rl = strlen(reply);
+    while (rl && isspace((unsigned char)reply[rl - 1]))
+        reply[--rl] = 0;
+    n = strlen(*hist);
+    need = n + rl + 4;
     *hist = realloc(*hist, need);
     snprintf(*hist + n, need - n, "%s\n", reply);
     free(reply);
@@ -400,12 +545,16 @@ void talk_loop(Model *M, double temp, int len)
     printf("Talk to the model (User:/Assistant: format). Ctrl-D quits.\n");
     for (;;)
     {
-        printf("You: "); fflush(stdout);
-        if (!fgets(line, sizeof line, stdin)) break;
+        printf("You: ");
+        fflush(stdout);
+        if (!fgets(line, sizeof line, stdin))
+            break;
         line[strcspn(line, "\n")] = 0;
-        if (*line) talk_turn(M, &hist, line, len, temp);
+        if (*line)
+            talk_turn(M, &hist, line, len, temp);
     }
-    printf("\n"); free(hist);
+    printf("\n");
+    free(hist);
 }
 
 /* Interactive loop: each line typed is a fresh prompt (no memory between lines); the model continues it
@@ -416,8 +565,10 @@ void chat_loop(Model *M, double temp, int len)
     printf("Type some text and press Enter; the model continues it. Ctrl-D quits.\n");
     for (;;)
     {
-        printf("> "); fflush(stdout);
-        if (!fgets(line, sizeof line, stdin)) break;
+        printf("> ");
+        fflush(stdout);
+        if (!fgets(line, sizeof line, stdin))
+            break;
         line[strcspn(line, "\n")] = 0;
         generate(M, line, len, temp, 0);
     }

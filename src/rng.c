@@ -1,4 +1,5 @@
 /*
+/*
  * rng.c - Random numbers (xorshift) and the FNV-1a hash.
  * (part of the stacked GPT program; shared declarations are in sgpt.h)
  *

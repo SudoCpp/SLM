@@ -31,46 +31,73 @@
 /* Allocate n zeroed reals and remember the block for acts_free. Also tallies a->bytes. */
 static real *aalloc(Acts *a, size_t n)
 {
-    real *p = calloc(n, sizeof(real)); a->blocks[a->nb++] = p; a->bytes += n * sizeof(real); return p;
+    real *p = calloc(n, sizeof(real));
+    a->blocks[a->nb++] = p;
+    a->bytes += n * sizeof(real);
+    return p;
 }
 /* Allocate every per-layer activation buffer listed in the file header. */
 static void layer_alloc(Acts *a, LayerActs *L, const Config *c)
 {
     size_t BT = (size_t)a->B * a->T, C = c->C, NH = c->NH, T = a->T;
-    L->ln1 = aalloc(a, BT * C); L->ln1m = aalloc(a, BT); L->ln1r = aalloc(a, BT);
-    L->qkv = aalloc(a, BT * 3 * C); L->atty = aalloc(a, BT * C);
-    L->att = aalloc(a, (size_t)a->B * NH * T * a->km);          /* km < T when attention is sparse */
-    L->ap = aalloc(a, BT * C); L->res2 = aalloc(a, BT * C);
-    L->ln2 = aalloc(a, BT * C); L->ln2m = aalloc(a, BT); L->ln2r = aalloc(a, BT);
-    L->fch = aalloc(a, BT * 4 * C); L->fchg = aalloc(a, BT * 4 * C); L->fp = aalloc(a, BT * C); L->res3 = aalloc(a, BT * C);
+    L->ln1 = aalloc(a, BT * C);
+    L->ln1m = aalloc(a, BT);
+    L->ln1r = aalloc(a, BT);
+    L->qkv = aalloc(a, BT * 3 * C);
+    L->atty = aalloc(a, BT * C);
+    L->att = aalloc(a, (size_t)a->B * NH * T * a->km); /* km < T when attention is sparse */
+    L->ap = aalloc(a, BT * C);
+    L->res2 = aalloc(a, BT * C);
+    L->ln2 = aalloc(a, BT * C);
+    L->ln2m = aalloc(a, BT);
+    L->ln2r = aalloc(a, BT);
+    L->fch = aalloc(a, BT * 4 * C);
+    L->fchg = aalloc(a, BT * 4 * C);
+    L->fp = aalloc(a, BT * C);
+    L->res3 = aalloc(a, BT * C);
 }
 /* Allocate all buffers for a batch of B sequences of T tokens and n_act layers (training = also gradient buffers).
  * Layers below first_train share one scratch buffer (their activations are never needed again). */
 void acts_alloc(Acts *a, const Config *c, int B, int T, int n_act, int first_train, int training)
 {
     memset(a, 0, sizeof(*a));
-    a->B = B; a->T = T; a->n_act = n_act; a->first_train = first_train;
+    a->B = B;
+    a->T = T;
+    a->n_act = n_act;
+    a->first_train = first_train;
     a->km = sparse_km(T, c->win, c->stride, c->sink);
     size_t BT = (size_t)B * T, C = c->C, V = c->V;
-    a->enc = aalloc(a, BT * C); a->lnf = aalloc(a, BT * C); a->lnfm = aalloc(a, BT); a->lnfr = aalloc(a, BT);
-    a->logits = aalloc(a, BT * V); a->probs = aalloc(a, BT * V);
+    a->enc = aalloc(a, BT * C);
+    a->lnf = aalloc(a, BT * C);
+    a->lnfm = aalloc(a, BT);
+    a->lnfr = aalloc(a, BT);
+    a->logits = aalloc(a, BT * V);
+    a->probs = aalloc(a, BT * V);
     layer_alloc(a, &a->scratch, c);
     for (int l = 0; l < n_act; l++)
-        if (l < first_train) a->la[l] = &a->scratch;
+        if (l < first_train)
+            a->la[l] = &a->scratch;
         else
         {
-            layer_alloc(a, &a->own[l], c); a->la[l] = &a->own[l];
+            layer_alloc(a, &a->own[l], c);
+            a->la[l] = &a->own[l];
         }
     if (training)
     {
-        a->dres = aalloc(a, BT * C); a->dlnf = aalloc(a, BT * C); a->dfchg = aalloc(a, BT * 4 * C);
-        a->dfch = aalloc(a, BT * 4 * C); a->dln2 = aalloc(a, BT * C); a->datty = aalloc(a, BT * C);
-        a->dqkv = aalloc(a, BT * 3 * C); a->dln1 = aalloc(a, BT * C);
+        a->dres = aalloc(a, BT * C);
+        a->dlnf = aalloc(a, BT * C);
+        a->dfchg = aalloc(a, BT * 4 * C);
+        a->dfch = aalloc(a, BT * 4 * C);
+        a->dln2 = aalloc(a, BT * C);
+        a->datty = aalloc(a, BT * C);
+        a->dqkv = aalloc(a, BT * 3 * C);
+        a->dln1 = aalloc(a, BT * C);
     }
 }
 /* Free every block allocated through aalloc. */
 void acts_free(Acts *a)
 {
-    for (int i = 0; i < a->nb; i++) free(a->blocks[i]);
+    for (int i = 0; i < a->nb; i++)
+        free(a->blocks[i]);
     a->nb = 0;
 }

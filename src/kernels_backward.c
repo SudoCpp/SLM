@@ -35,44 +35,52 @@
  * ACTIVATION: dinp = f'(pre-activation) * dout, elementwise (see activations.c).
  */
 #include "sgpt.h"
-#include "blas_helpers.h"   /* optional CBLAS path, built only with -DHAVE_BLAS */
+#include "blas_helpers.h" /* optional CBLAS path, built only with -DHAVE_BLAS */
 
 /* ------------------------------------------------------------------ kernels (backward) */
 /* Embedding backward: scatter-add each position's gradient into the row of the token it came from.
  * Serial on purpose: the same token id can appear many times, so parallel writes would race. */
 void encoder_backward(real *dwte, const real *dout, const int *tok, int B, int T, int C)
 {
-    for (int b = 0; b < B; b++) for (int t = 0; t < T; t++)
-    {
-        const real *d = dout + ((size_t)b * T + t) * C; real *e = dwte + (size_t)tok[b * T + t] * C;
-        for (int i = 0; i < C; i++) e[i] += d[i];
-    }
+    for (int b = 0; b < B; b++)
+        for (int t = 0; t < T; t++)
+        {
+            const real *d = dout + ((size_t)b * T + t) * C;
+            real *e = dwte + (size_t)tok[b * T + t] * C;
+            for (int i = 0; i < C; i++)
+                e[i] += d[i];
+        }
 }
 /* Needs the saved inp, mean and rstd from the forward pass (xhat is recomputed, not stored). */
 void layernorm_backward(real *dinp, real *dw, real *db, const real *dout, const real *inp,
-                               const real *w, const real *mean, const real *rstd, int N, int C)
-                               {
+                        const real *w, const real *mean, const real *rstd, int N, int C)
+{
     for (int n = 0; n < N; n++)
     {
-        const real *d = dout + (size_t)n * C, *x = inp + (size_t)n * C; real *di = dinp + (size_t)n * C;
+        const real *d = dout + (size_t)n * C, *x = inp + (size_t)n * C;
+        real *di = dinp + (size_t)n * C;
         real m = mean[n], s = rstd[n], a = 0, b = 0;
         for (int i = 0; i < C; i++)
         {
-            real nm = (x[i] - m) * s, dn = w[i] * d[i]; a += dn; b += dn * nm;
+            real nm = (x[i] - m) * s, dn = w[i] * d[i];
+            a += dn;
+            b += dn * nm;
         }
-        a /= C; b /= C;
+        a /= C;
+        b /= C;
         for (int i = 0; i < C; i++)
         {
             real nm = (x[i] - m) * s, dn = w[i] * d[i];
-            db[i] += d[i]; dw[i] += nm * d[i];
+            db[i] += d[i];
+            dw[i] += nm * d[i];
             di[i] += (dn - a - nm * b) * s;
         }
     }
 }
 /* dW or dB may be NULL (frozen); dinp may be NULL. Everything accumulates (+=). */
 void matmul_backward(real *dinp, real *dW, real *dB, const real *dout, const real *inp, const real *W,
-                            int N, int Ci, int Co)
-                            {
+                     int N, int Ci, int Co)
+{
 #ifdef HAVE_BLAS
     if (dinp)
         sgpt_gemm(CblasNoTrans, CblasNoTrans, N, Ci, Co,
@@ -82,44 +90,51 @@ void matmul_backward(real *dinp, real *dW, real *dB, const real *dout, const rea
                   (real)1.0, dout, Co, inp, Ci, (real)1.0, dW, Ci);
     if (dB)
     {
-        #pragma omp parallel for if((size_t)N * Co > 65536)
+#pragma omp parallel for if ((size_t)N * Co > 65536)
         for (int j = 0; j < Co; j++)
         {
             double sum = 0.0;
-            for (int n = 0; n < N; n++) sum += (double)dout[(size_t)n * Co + j];
+            for (int n = 0; n < N; n++)
+                sum += (double)dout[(size_t)n * Co + j];
             dB[j] += (real)sum;
         }
     }
 #else
     if (dinp)
-    {                                   /* dinp = dout . W; parallel over rows n (no write conflicts) */
-        #pragma omp parallel for
+    { /* dinp = dout . W; parallel over rows n (no write conflicts) */
+#pragma omp parallel for
         for (int n = 0; n < N; n++)
         {
             real *di = dinp + (size_t)n * Ci;
             for (int j = 0; j < Co; j++)
             {
-                real g = dout[(size_t)n * Co + j]; const real *w = W + (size_t)j * Ci;
-                for (int i = 0; i < Ci; i++) di[i] += g * w[i];
+                real g = dout[(size_t)n * Co + j];
+                const real *w = W + (size_t)j * Ci;
+                for (int i = 0; i < Ci; i++)
+                    di[i] += g * w[i];
             }
         }
     }
     if (dW || dB)
-    {                               /* dW = dout^T . inp, dB = column sums of dout;
-                                                   * parallel over output units j so each thread owns row j of dW */
-        #pragma omp parallel for
+    { /* dW = dout^T . inp, dB = column sums of dout;
+       * parallel over output units j so each thread owns row j of dW */
+#pragma omp parallel for
         for (int j = 0; j < Co; j++)
         {
             real *dw = dW ? dW + (size_t)j * Ci : NULL, db = 0;
             for (int n = 0; n < N; n++)
             {
-                real g = dout[(size_t)n * Co + j]; db += g;
+                real g = dout[(size_t)n * Co + j];
+                db += g;
                 if (dw)
                 {
-                    const real *x = inp + (size_t)n * Ci; for (int i = 0; i < Ci; i++) dw[i] += g * x[i];
+                    const real *x = inp + (size_t)n * Ci;
+                    for (int i = 0; i < Ci; i++)
+                        dw[i] += g * x[i];
                 }
             }
-            if (dB) dB[j] += db;
+            if (dB)
+                dB[j] += db;
         }
     }
 #endif
@@ -130,50 +145,57 @@ void matmul_backward(real *dinp, real *dW, real *dB, const real *dout, const rea
  * splitting over t would race on dk/dv; within one (b,h) the loop over t is serial. */
 void attention_backward(real *dqkv, const real *dout, const real *qkv, const real *att, int B, int T, int C, int NH, Sparse sp)
 {
-    int hs = C / NH; real scale = 1 / sqrt((real)hs);
-    #pragma omp parallel for collapse(2)
-    for (int b = 0; b < B; b++) for (int h = 0; h < NH; h++)
-    {
-        real datt[MAXT]; int idx[MAXT];
-        for (int t = 0; t < T; t++)
+    int hs = C / NH;
+    real scale = 1 / sqrt((real)hs);
+#pragma omp parallel for collapse(2)
+    for (int b = 0; b < B; b++)
+        for (int h = 0; h < NH; h++)
         {
-            int n = sparse_keys(t, sp.win, sp.stride, sp.sink, idx);
-            const real *a = att + (((size_t)b * NH + h) * T + t) * sp.km;
-            const real *d = dout + ((size_t)b * T + t) * C + h * hs;
-            const real *q = qkv + ((size_t)b * T + t) * 3 * C + h * hs;
-            real *dq = dqkv + ((size_t)b * T + t) * 3 * C + h * hs;
-            real dot = 0;                              /* sum_k a_k * da_k, the softmax-backward correction */
-            for (int ci = 0; ci < n; ci++)
+            real datt[MAXT];
+            int idx[MAXT];
+            for (int t = 0; t < T; t++)
             {
-                const real *v = qkv + ((size_t)b * T + idx[ci]) * 3 * C + 2 * C + h * hs;
-                real *dv = dqkv + ((size_t)b * T + idx[ci]) * 3 * C + 2 * C + h * hs;
-                real s = 0;
-                for (int i = 0; i < hs; i++)
+                int n = sparse_keys(t, sp.win, sp.stride, sp.sink, idx);
+                const real *a = att + (((size_t)b * NH + h) * T + t) * sp.km;
+                const real *d = dout + ((size_t)b * T + t) * C + h * hs;
+                const real *q = qkv + ((size_t)b * T + t) * 3 * C + h * hs;
+                real *dq = dqkv + ((size_t)b * T + t) * 3 * C + h * hs;
+                real dot = 0; /* sum_k a_k * da_k, the softmax-backward correction */
+                for (int ci = 0; ci < n; ci++)
                 {
-                    s += d[i] * v[i]; dv[i] += a[ci] * d[i];
+                    const real *v = qkv + ((size_t)b * T + idx[ci]) * 3 * C + 2 * C + h * hs;
+                    real *dv = dqkv + ((size_t)b * T + idx[ci]) * 3 * C + 2 * C + h * hs;
+                    real s = 0;
+                    for (int i = 0; i < hs; i++)
+                    {
+                        s += d[i] * v[i];
+                        dv[i] += a[ci] * d[i];
+                    }
+                    datt[ci] = s;
+                    dot += a[ci] * s;
                 }
-                datt[ci] = s; dot += a[ci] * s;
-            }
-            for (int ci = 0; ci < n; ci++)
-            {
-                const real *k = qkv + ((size_t)b * T + idx[ci]) * 3 * C + C + h * hs;
-                real *dk = dqkv + ((size_t)b * T + idx[ci]) * 3 * C + C + h * hs;
-                real g = a[ci] * (datt[ci] - dot) * scale;      /* softmax backward, then scale */
-                for (int i = 0; i < hs; i++)
+                for (int ci = 0; ci < n; ci++)
                 {
-                    dq[i] += g * k[i]; dk[i] += g * q[i];
+                    const real *k = qkv + ((size_t)b * T + idx[ci]) * 3 * C + C + h * hs;
+                    real *dk = dqkv + ((size_t)b * T + idx[ci]) * 3 * C + C + h * hs;
+                    real g = a[ci] * (datt[ci] - dot) * scale; /* softmax backward, then scale */
+                    for (int i = 0; i < hs; i++)
+                    {
+                        dq[i] += g * k[i];
+                        dk[i] += g * q[i];
+                    }
                 }
             }
         }
-    }
 }
 /* dinp += f'(inp) * dout elementwise; inp is the saved PRE-activation (fch). */
 void act_backward(real *dinp, const real *inp, const real *dout, int rows, int H, const unsigned char *act)
 {
-    #pragma omp parallel for
+#pragma omp parallel for
     for (int r = 0; r < rows; r++)
     {
         size_t o = (size_t)r * H;
-        for (int j = 0; j < H; j++) dinp[o + j] += act_d(act[j], inp[o + j]) * dout[o + j];
+        for (int j = 0; j < H; j++)
+            dinp[o + j] += act_d(act[j], inp[o + j]) * dout[o + j];
     }
 }
