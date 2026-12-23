@@ -396,3 +396,29 @@ What is your cat called?
 | does not act like a chat partner | train on `User:` / `Assistant:` text, or use `--complete` |
 | loss jumps after resuming | add `--start-frac` |
 | old answers lost after new training | go back to the backup; mix in old data, lower `--lr`, try `--distill` or `--lora-r` |
+
+---------------------------------------------------------------------------------------------------
+
+## Part 9. Newer features
+
+### Build options
+```bash
+cmake -S . -B build                        # as before: 64-bit, up to 256 layers
+cmake -S . -B build -DUSE_BLAS=ON          # needs cblas.h (for example libopenblas-dev); time it both ways
+cmake -S . -B build -DUSE_FLOAT32=ON       # 32-bit: less memory. Models from a 64-bit build will NOT load
+cmake -S . -B build -DMAX_LAYERS=512       # raise the layer limit
+```
+CMake remembers these settings in `build/`. Turn one off again with `=OFF`.
+
+### Keep the optimizer's memory across a resume
+```bash
+bin/stacked_gpt --data data/child_farm.txt --stages 4 --steps 500 --opt-state --checkpoint 100 --save m.bin
+bin/stacked_gpt --load m.bin --data data/child_farm.txt --stages 4 --steps 500 --opt-state --start-frac 0.5 --save m.bin
+```
+This writes `m.bin.opt` beside the model (about twice its size). Command line only, not the TUI or LoRA.
+
+### Bits per byte
+Validation lines also show `bpb`: lower is better. Unlike loss, it can be compared between vocabulary sizes, on the same text and settings.
+
+### Lessons that are too long
+`/teach` now refuses a lesson that does not fit in the model's context. Shorten the question or the answer.

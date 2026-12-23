@@ -14,21 +14,21 @@
  *   layout() is the single place that defines the order, and is used with base == NULL to
  *   count and with a base pointer to assign the pointers.
  *
- *   Order:  wte | layer 0 | layer 1 | ... | layer L-1 | lnf (final layernorm: weight, bias)
+ *   Order:  token_embedding | layer 0 | layer 1 | ... | layer L-1 | lnf (final layernorm: weight, bias)
  *   Positions are NOT learned: rotary embeddings (RoPE) are applied inside attention, so there
- *   is no position table. The output head reuses wte (weight tying), so no separate matrix.
+ *   is no position table. The output head reuses token_embedding (weight tying), so no separate matrix.
  *
  *   Per layer (C = width, matrices stored W[out][in], see below):
- *     ln1w, ln1b    C, C        layernorm before attention (scale, shift)
- *     qkvw          3C x C      query, key, value projections stacked (3C outputs)
- *     qkvb          3C
- *     apw           C x C       attention output projection ("ap")
- *     apb           C
- *     ln2w, ln2b    C, C        layernorm before the MLP
- *     fcw           4C x C      MLP up-projection ("fc"), hidden width 4C
- *     fcb           4C
- *     fpw           C x 4C      MLP down-projection ("fp")
- *     fpb           C
+ *     attn_norm_gain, attn_norm_bias    C, C        layernorm before attention (scale, shift)
+ *     qkv_weight          3C x C      query, key, value projections stacked (3C outputs)
+ *     qkv_bias          3C
+ *     attn_proj_weight           C x C       attention output projection ("ap")
+ *     attn_proj_bias           C
+ *     mlp_norm_gain, mlp_norm_bias    C, C        layernorm before the MLP
+ *     mlp_up_weight           4C x C      MLP up-projection ("fc"), hidden width 4C
+ *     mlp_up_bias           4C
+ *     mlp_down_weight           C x 4C      MLP down-projection ("fp")
+ *     mlp_down_bias           C
  *   Parameters per layer = 2C + (3C^2 + 3C) + (C^2 + C) + 2C + (4C^2 + 4C) + (4C^2 + C)
  *                        = 12 C^2 + 13 C                      (layer_size)
  *   Total n = V*C + L*(12 C^2 + 13 C) + 2C.
@@ -42,17 +42,17 @@
  *
  * IDENTITY INIT (why stacking works)
  *   Each block computes   x = x + Attn(LN1(x));   x = x + MLP(LN2(x))   (residual connections).
- *   If the output projections apw and fpw (and their biases) are ZERO, both added terms are
+ *   If the output projections attn_proj_weight and mlp_down_weight (and their biases) are ZERO, both added terms are
  *   exactly 0, so the block is the identity function: x -> x. Therefore a freshly added
  *   layer does not change the network's output at all: the grown model (2 -> 4 -> 8 layers)
  *   starts with exactly the loss the smaller model had, and training continues from there
- *   instead of from a damaged network. Only the "inner" weights (qkvw, fcw) get random
- *   values: they must be non-zero so that the gradient reaching apw/fpw is non-zero (if
+ *   instead of from a damaged network. Only the "inner" weights (qkv_weight, mlp_up_weight) get random
+ *   values: they must be non-zero so that the gradient reaching attn_proj_weight/mlp_down_weight is non-zero (if
  *   everything were zero, nothing could ever learn). Layernorm scales start at 1, shifts at 0.
  *   The weight standard deviation sd is typically 0.02 (GPT-2 style).
  *
  * MIXED ACTIVATIONS
- *   The MLP has 4C hidden units. In "mixed" mode unit j uses activation number j % NACT
+ *   The MLP has 4C hidden units. In "mixed" mode unit j uses activation number j % NUM_ACTIVATIONS
  *   (6 different functions, see activations.c); otherwise every unit is GELU (id 0). The id
  *   table M->act has 4C entries and is shared by all layers, so layers can be copied freely.
  */
@@ -63,111 +63,82 @@
 /* Walk the parameter layout and return the total number of reals. With base == NULL it only
  * counts; otherwise it also sets every pointer in p to base + its offset. The order of the
  * TAKE lines IS the file/memory format: change it and old model files become unreadable.
- * Layer tensors are contiguous (the ln1w..fpb of one layer form one block of layer_size). */
-size_t layout(Ptrs *p, const Config *c, real *base)
+ * Layer tensors are contiguous (the attn_norm_gain..fpb of one layer form one block of layer_size). */
+size_t layout(Ptrs *ptrs, const Config *config, real *base)
 {
-    size_t n = 0, C = c->C;
+    size_t offset = 0, embed_dim = config->embed_dim;
     /* TAKE: assign the current offset to ptr (if base given), then advance by len reals */
-#define TAKE(ptr, len)        \
-    do                        \
-    {                         \
-        if (base)             \
-            (ptr) = base + n; \
-        n += (len);           \
-    } while (0)
-    TAKE(p->wte, (size_t)c->V * C);
-    for (int l = 0; l < c->L; l++)
+#define TAKE(ptr, len) do { if (base) (ptr) = base + offset; offset += (len); } while (0)
+    TAKE(ptrs->token_embedding, (size_t)config->vocab_size * embed_dim);
+    for (int layer = 0; layer < config->num_layers; layer++)
     {
-        TAKE(p->l[l].ln1w, C);
-        TAKE(p->l[l].ln1b, C);
-        TAKE(p->l[l].qkvw, 3 * C * C);
-        TAKE(p->l[l].qkvb, 3 * C);
-        TAKE(p->l[l].apw, C * C);
-        TAKE(p->l[l].apb, C);
-        TAKE(p->l[l].ln2w, C);
-        TAKE(p->l[l].ln2b, C);
-        TAKE(p->l[l].fcw, 4 * C * C);
-        TAKE(p->l[l].fcb, 4 * C);
-        TAKE(p->l[l].fpw, 4 * C * C);
-        TAKE(p->l[l].fpb, C);
+        TAKE(ptrs->layers[layer].attn_norm_gain, embed_dim);       TAKE(ptrs->layers[layer].attn_norm_bias, embed_dim);
+        TAKE(ptrs->layers[layer].qkv_weight, 3 * embed_dim * embed_dim); TAKE(ptrs->layers[layer].qkv_bias, 3 * embed_dim);
+        TAKE(ptrs->layers[layer].attn_proj_weight, embed_dim * embed_dim);    TAKE(ptrs->layers[layer].attn_proj_bias, embed_dim);
+        TAKE(ptrs->layers[layer].mlp_norm_gain, embed_dim);       TAKE(ptrs->layers[layer].mlp_norm_bias, embed_dim);
+        TAKE(ptrs->layers[layer].mlp_up_weight, 4 * embed_dim * embed_dim); TAKE(ptrs->layers[layer].mlp_up_bias, 4 * embed_dim);
+        TAKE(ptrs->layers[layer].mlp_down_weight, 4 * embed_dim * embed_dim); TAKE(ptrs->layers[layer].mlp_down_bias, embed_dim);
     }
-    TAKE(p->lnfw, C);
-    TAKE(p->lnfb, C);
+    TAKE(ptrs->final_norm_gain, embed_dim); TAKE(ptrs->final_norm_bias, embed_dim);
 #undef TAKE
-    return n;
+    return offset;
 }
 /* Number of parameters of one transformer block: 12 C^2 + 13 C (derivation in the header).
- * Equals the span from ln1w to fpb in layout(); used to copy whole layers at once. */
-size_t layer_size(const Config *c)
+ * Equals the span from attn_norm_gain to mlp_down_bias in layout(); used to copy whole layers at once. */
+size_t layer_size(const Config *config)
 {
-    size_t C = c->C;
-    return 12 * C * C + 13 * C;
+    size_t embed_dim = config->embed_dim; return 12 * embed_dim * embed_dim + 13 * embed_dim;
 }
 
+
 /* p[i] = N(0, sd^2) random numbers. */
-void fill_normal(real *p, size_t n, double sd)
+void fill_normal(real *values, size_t count, double std_dev)
 {
-    for (size_t i = 0; i < n; i++)
-        p[i] = (real)(sd * rnd_normal());
+    for (size_t i = 0; i < count; i++) values[i] = (real)(std_dev * rnd_normal());
 }
-static void fill_const(real *p, size_t n, double x)
+static void fill_const(real *values, size_t count, double value)
 {
-    for (size_t i = 0; i < n; i++)
-        p[i] = (real)x;
+    for (size_t i = 0; i < count; i++) values[i] = (real)value;
 }
 
 /* Allocate a model for config c with all tensors initialized as described in the header:
  * random N(0, sd^2) for the embedding and the qkv / fc weights, ones for layernorm scales,
  * zeros elsewhere (so every block is the identity). Also builds the RoPE tables and an empty
  * tokenizer (byte level) that the caller may fill in. grads / m / v start at zero. */
-void model_init(Model *M, const Config *c, double sd)
+void model_init(Model *model, const Config *config, double std_dev)
 {
-    M->c = *c;
-    M->lora = NULL;
-    M->mixed = 0;
-    M->optim = 0;
-    M->abl_l = -1;
-    M->abl_j = 0;
-    M->act = calloc((size_t)4 * c->C, 1);
-    memset(&M->tok, 0, sizeof M->tok);
-    M->n = layout(&M->P, c, NULL);
-    M->params = calloc(M->n, sizeof(real));
-    M->grads = calloc(M->n, sizeof(real));
-    M->m = calloc(M->n, sizeof(real));
-    M->v = calloc(M->n, sizeof(real));
-    layout(&M->P, c, M->params);
-    layout(&M->G, c, M->grads); /* same offsets, different base arrays */
-    size_t C = c->C;
-    fill_normal(M->P.wte, (size_t)c->V * C, sd);
-    for (int l = 0; l < c->L; l++)
+    model->config = *config; model->lora = NULL; model->mixed_activations = 0; model->optimizer = 0; model->ablate_layer = -1; model->ablate_unit = 0; model->activation_ids = calloc((size_t)4 * config->embed_dim, 1);
+    memset(&model->tokenizer, 0, sizeof model->tokenizer);
+    model->param_count = layout(&model->weights, config, NULL);
+    model->params = calloc(model->param_count, sizeof(real)); model->grads = calloc(model->param_count, sizeof(real));
+    model->adam_mean = calloc(model->param_count, sizeof(real));      model->adam_variance = calloc(model->param_count, sizeof(real));
+    layout(&model->weights, config, model->params); layout(&model->weight_grads, config, model->grads);       /* same offsets, different base arrays */
+    size_t embed_dim = config->embed_dim;
+    fill_normal(model->weights.token_embedding, (size_t)config->vocab_size * embed_dim, std_dev);
+    for (int layer = 0; layer < config->num_layers; layer++)
     {
-        fill_const(M->P.l[l].ln1w, C, 1);
-        fill_const(M->P.l[l].ln2w, C, 1);
-        fill_normal(M->P.l[l].qkvw, 3 * C * C, sd);
-        fill_normal(M->P.l[l].fcw, 4 * C * C, sd);
-        /* apw, fpw, and all biases stay 0: every block starts as the identity function */
+        fill_const(model->weights.layers[layer].attn_norm_gain, embed_dim, 1); fill_const(model->weights.layers[layer].mlp_norm_gain, embed_dim, 1);
+        fill_normal(model->weights.layers[layer].qkv_weight, 3 * embed_dim * embed_dim, std_dev);
+        fill_normal(model->weights.layers[layer].mlp_up_weight, 4 * embed_dim * embed_dim, std_dev);
+        /* attn_proj_weight, mlp_down_weight, and all biases stay 0: every block starts as the identity function */
     }
-    fill_const(M->P.lnfw, C, 1);
+    fill_const(model->weights.final_norm_gain, embed_dim, 1);
     /* RoPE: each head's vector is seen as hs/2 pairs; pair i is rotated by angle pos * theta_i
      * with theta_i = base^(-2i/hs): fast rotation for early pairs, slow for later ones.
      * Tables hold cos and sin for every position t < T and pair i, laid out [T][hs/2]. */
-    int hs = c->C / c->NH, h2 = hs / 2; /* rotary tables: angle = pos * base^(-2i/hs) */
-    M->rcos = malloc(((size_t)c->T * h2 + 1) * sizeof(real));
-    M->rsin = malloc(((size_t)c->T * h2 + 1) * sizeof(real));
-    for (int t = 0; t < c->T; t++)
-        for (int i = 0; i < h2; i++)
-        {
-            double ang = t * pow(ROPE_BASE, -2.0 * i / hs);
-            M->rcos[(size_t)t * h2 + i] = (real)cos(ang);
-            M->rsin[(size_t)t * h2 + i] = (real)sin(ang);
-        }
+    int head_size = config->embed_dim / config->num_heads, half_head = head_size / 2;                         /* rotary tables: angle = pos * base^(-2i/hs) */
+    model->rope_cos = malloc(((size_t)config->seq_len * half_head + 1) * sizeof(real)); model->rope_sin = malloc(((size_t)config->seq_len * half_head + 1) * sizeof(real));
+    for (int position = 0; position < config->seq_len; position++) for (int pair = 0; pair < half_head; pair++)
+    {
+        double angle = position * pow(ROPE_BASE, -2.0 * pair / head_size);
+        model->rope_cos[(size_t)position * half_head + pair] = (real)cos(angle); model->rope_sin[(size_t)position * half_head + pair] = (real)sin(angle);
+    }
 }
 
-/* Choose the hidden-unit activations: mixed = 1 -> unit j uses function j % NACT, so each
- * group of NACT neighbouring units covers all function types; mixed = 0 -> all GELU (id 0). */
-void set_act_mode(Model *M, int mixed)
+/* Choose the hidden-unit activations: mixed = 1 -> unit j uses function j % NUM_ACTIVATIONS, so each
+ * group of NUM_ACTIVATIONS neighbouring units covers all function types; mixed = 0 -> all GELU (id 0). */
+void set_act_mode(Model *model, int mixed)
 {
-    M->mixed = mixed;
-    for (int j = 0; j < 4 * M->c.C; j++)
-        M->act[j] = mixed ? (unsigned char)(j % NACT) : 0;
+    model->mixed_activations = mixed;
+    for (int unit = 0; unit < 4 * model->config.embed_dim; unit++) model->activation_ids[unit] = mixed ? (unsigned char)(unit % NUM_ACTIVATIONS) : 0;
 }

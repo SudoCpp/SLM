@@ -20,403 +20,262 @@
  *   4. Recompute W = W0 + s*B*A in M->params.
  * Everything else (embedding, layernorms, biases, and the W0 copies) stays frozen.
  *
- * Adapted matrices: per layer the four big ones, qkvw [3C][C], apw [C][C], fcw [4C][C], fpw [C][4C].
+ * Adapted matrices: per layer the four big ones, qkv_weight [3C][C], attn_proj_weight [C][C], mlp_up_weight [4C][C], mlp_down_weight [C][4C].
  * Memory cost: one extra copy of those matrices (W0) plus the tiny A, B and their Adam moments.
  * File format (.lora): "LORA1\0\0\0", ints (r, L, C, sizeof(real)), double alpha, uint64 hash of W0,
  * then A and B of every adapted matrix in order. The hash lets us warn if an adapter is loaded onto a
  * different base model than the one it was trained on.
  */
 #include "sgpt.h"
-#include "blas_helpers.h" /* optional CBLAS path, built only with -DHAVE_BLAS */
+#include "blas_helpers.h"   /* optional CBLAS path, built only with -DHAVE_BLAS */
 
-#define NM 4 /* adapted matrices per layer */
+#define MATRICES_PER_LAYER 4                                   /* adapted matrices per layer */
 
 typedef struct
 {
-    int out, in;                       /* W is [out][in] */
-    real *W, *dW;                      /* effective weight and its gradient, inside M->params / M->grads */
-    real *W0;                          /* frozen copy of the original weight */
-    real *A, *B;                       /* A [r][in], B [out][r] */
-    real *gA, *gB, *mA, *vA, *mB, *vB; /* gradients and Adam moments of A and B */
+    int out_dim, in_dim;                               /* W is [out][in] */
+    real *weight, *weight_grad;                              /* effective weight and its gradient, inside M->params / M->grads */
+    real *base_weight;                                  /* frozen copy of the original weight */
+    real *down, *up;                               /* A [r][in], B [out][r] */
+    real *grad_down, *grad_up, *down_mean, *down_variance, *up_mean, *up_variance;         /* gradients and Adam moments of A and B */
 } LMat;
 
 struct Lora
 {
-    int r, L;
-    double alpha;
-    size_t C;
-    int nm;
-    LMat m[MAXL * NM];
+    int rank, num_layers; double alpha; size_t embed_dim;
+    int num_matrices; LMat matrices[MAX_LAYERS * MATRICES_PER_LAYER];
 };
 
-static void mat_list(Model *M, Lora *Lr)
+static void mat_list(Model *model, Lora *lora)
 {
-    size_t C = (size_t)M->c.C;
-    int k = 0;
-    for (int l = 0; l < M->c.L; l++)
+    size_t embed_dim = (size_t)model->config.embed_dim; int matrix_num = 0;
+    for (int layer = 0; layer < model->config.num_layers; layer++)
     {
-        real *w[NM] = {M->P.l[l].qkvw, M->P.l[l].apw, M->P.l[l].fcw, M->P.l[l].fpw};
-        real *g[NM] = {M->G.l[l].qkvw, M->G.l[l].apw, M->G.l[l].fcw, M->G.l[l].fpw};
-        int o[NM] = {(int)(3 * C), (int)C, (int)(4 * C), (int)C}, in[NM] = {(int)C, (int)C, (int)C, (int)(4 * C)};
-        for (int j = 0; j < NM; j++, k++)
-        {
-            Lr->m[k].W = w[j];
-            Lr->m[k].dW = g[j];
-            Lr->m[k].out = o[j];
-            Lr->m[k].in = in[j];
-        }
+        real *weights[MATRICES_PER_LAYER] = { model->weights.layers[layer].qkv_weight, model->weights.layers[layer].attn_proj_weight, model->weights.layers[layer].mlp_up_weight, model->weights.layers[layer].mlp_down_weight };
+        real *grads[MATRICES_PER_LAYER] = { model->weight_grads.layers[layer].qkv_weight, model->weight_grads.layers[layer].attn_proj_weight, model->weight_grads.layers[layer].mlp_up_weight, model->weight_grads.layers[layer].mlp_down_weight };
+        int out_dims[MATRICES_PER_LAYER] = { (int)(3 * embed_dim), (int)embed_dim, (int)(4 * embed_dim), (int)embed_dim }, in_dims[MATRICES_PER_LAYER] = { (int)embed_dim, (int)embed_dim, (int)embed_dim, (int)(4 * embed_dim) };
+        for (int which = 0; which < MATRICES_PER_LAYER; which++, matrix_num++) { lora->matrices[matrix_num].weight = weights[which]; lora->matrices[matrix_num].weight_grad = grads[which]; lora->matrices[matrix_num].out_dim = out_dims[which]; lora->matrices[matrix_num].in_dim = in_dims[which]; }
     }
-    Lr->nm = k;
+    lora->num_matrices = matrix_num;
 }
 
 /* W = W0 + s * B * A for one matrix. */
-static void mat_apply(const LMat *m, int r, real s)
+static void mat_apply(const LMat *mat, int rank, real scale)
 {
 #ifdef HAVE_BLAS
-    size_t nw = (size_t)m->out * (size_t)m->in;
-    memcpy(m->W, m->W0, nw * sizeof(real));
-    sgpt_gemm(CblasNoTrans, CblasNoTrans, m->out, m->in, r,
-              s, m->B, r, m->A, m->in, (real)1.0, m->W, m->in);
+    size_t num_weights = (size_t)mat->out_dim * (size_t)mat->in_dim;
+    memcpy(mat->weight, mat->base_weight, num_weights * sizeof(real));
+    sgpt_gemm(CblasNoTrans, CblasNoTrans, mat->out_dim, mat->in_dim, rank,
+              scale, mat->up, rank, mat->down, mat->in_dim, (real)1.0, mat->weight, mat->in_dim);
 #else
-#pragma omp parallel for schedule(static)
-    for (int o = 0; o < m->out; o++)
+    #pragma omp parallel for schedule(static)
+    for (int out_row = 0; out_row < mat->out_dim; out_row++)
     {
-        real *w = m->W + (size_t)o * m->in;
-        const real *w0 = m->W0 + (size_t)o * m->in, *b = m->B + (size_t)o * r;
-        for (int i = 0; i < m->in; i++)
-            w[i] = w0[i];
-        for (int k = 0; k < r; k++)
+        real *weight_row = mat->weight + (size_t)out_row * mat->in_dim; const real *base_row = mat->base_weight + (size_t)out_row * mat->in_dim, *up_row = mat->up + (size_t)out_row * rank;
+        for (int i = 0; i < mat->in_dim; i++) weight_row[i] = base_row[i];
+        for (int t = 0; t < rank; t++)
         {
-            real sb = s * b[k];
-            if (sb == 0)
-                continue;
-            const real *a = m->A + (size_t)k * m->in;
-            for (int i = 0; i < m->in; i++)
-                w[i] += sb * a[i];
+            real scaled_up = scale * up_row[t]; if (scaled_up == 0) continue;
+            const real *down_row = mat->down + (size_t)t * mat->in_dim;
+            for (int i = 0; i < mat->in_dim; i++) weight_row[i] += scaled_up * down_row[i];
         }
     }
 #endif
 }
 
 /* Hash of the frozen base weights, to recognise the base model an adapter belongs to. */
-static uint64_t base_hash(const Lora *Lr)
+static uint64_t base_hash(const Lora *lora)
 {
-    uint64_t h = 1469598103934665603ULL;
-    for (int k = 0; k < Lr->nm; k++)
+    uint64_t hash = 1469598103934665603ULL;
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++)
     {
-        const unsigned char *p = (const unsigned char *)Lr->m[k].W0;
-        size_t n = (size_t)Lr->m[k].out * Lr->m[k].in * sizeof(real);
-        for (size_t i = 0; i < n; i += 7)
-        {
-            h ^= p[i];
-            h *= 1099511628211ULL;
-        } /* every 7th byte is plenty for an identity check */
+        const unsigned char *bytes = (const unsigned char *)lora->matrices[matrix_num].base_weight; size_t num_bytes = (size_t)lora->matrices[matrix_num].out_dim * lora->matrices[matrix_num].in_dim * sizeof(real);
+        for (size_t i = 0; i < num_bytes; i += 7) { hash ^= bytes[i]; hash *= 1099511628211ULL; }          /* every 7th byte is plenty for an identity check */
     }
-    return h;
+    return hash;
 }
 
 /* Turn LoRA on: copy W0, create A (random) and B (zero). Returns 0 on success. */
-int lora_enable(Model *M, int r, double alpha)
+int lora_enable(Model *model, int rank, double alpha)
 {
-    if (M->lora)
+    if (model->lora) { fprintf(stderr, "LoRA is already on (/lora off first)\n"); return 1; }
+    if (rank < 1 || rank > model->config.embed_dim) { fprintf(stderr, "LoRA rank must be 1..%d\n", model->config.embed_dim); return 1; }
+    Lora *lora = calloc(1, sizeof *lora); lora->rank = rank; lora->alpha = alpha > 0 ? alpha : 2.0 * rank; lora->num_layers = model->config.num_layers; lora->embed_dim = (size_t)model->config.embed_dim;
+    mat_list(model, lora);
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++)
     {
-        fprintf(stderr, "LoRA is already on (/lora off first)\n");
-        return 1;
+        LMat *mat = &lora->matrices[matrix_num]; size_t num_weights = (size_t)mat->out_dim * mat->in_dim, down_size = (size_t)rank * mat->in_dim, up_size = (size_t)mat->out_dim * rank;
+        mat->base_weight = malloc(num_weights * sizeof(real)); memcpy(mat->base_weight, mat->weight, num_weights * sizeof(real));
+        mat->down = malloc(down_size * sizeof(real)); mat->up = calloc(up_size, sizeof(real));
+        mat->grad_down = calloc(down_size, sizeof(real)); mat->grad_up = calloc(up_size, sizeof(real));
+        mat->down_mean = calloc(down_size, sizeof(real)); mat->down_variance = calloc(down_size, sizeof(real)); mat->up_mean = calloc(up_size, sizeof(real)); mat->up_variance = calloc(up_size, sizeof(real));
+        fill_normal(mat->down, down_size, 1.0 / sqrt((double)mat->in_dim));
     }
-    if (r < 1 || r > M->c.C)
-    {
-        fprintf(stderr, "LoRA rank must be 1..%d\n", M->c.C);
-        return 1;
-    }
-    Lora *Lr = calloc(1, sizeof *Lr);
-    Lr->r = r;
-    Lr->alpha = alpha > 0 ? alpha : 2.0 * r;
-    Lr->L = M->c.L;
-    Lr->C = (size_t)M->c.C;
-    mat_list(M, Lr);
-    for (int k = 0; k < Lr->nm; k++)
-    {
-        LMat *m = &Lr->m[k];
-        size_t nw = (size_t)m->out * m->in, na = (size_t)r * m->in, nb = (size_t)m->out * r;
-        m->W0 = malloc(nw * sizeof(real));
-        memcpy(m->W0, m->W, nw * sizeof(real));
-        m->A = malloc(na * sizeof(real));
-        m->B = calloc(nb, sizeof(real));
-        m->gA = calloc(na, sizeof(real));
-        m->gB = calloc(nb, sizeof(real));
-        m->mA = calloc(na, sizeof(real));
-        m->vA = calloc(na, sizeof(real));
-        m->mB = calloc(nb, sizeof(real));
-        m->vB = calloc(nb, sizeof(real));
-        fill_normal(m->A, na, 1.0 / sqrt((double)m->in));
-    }
-    M->lora = Lr;
+    model->lora = lora;
     printf("LoRA on: rank %d, alpha %g, %d matrices, %.3fM trainable adapter params (the base weights are frozen)\n",
-           r, Lr->alpha, Lr->nm, lora_params(M) / 1e6);
+           rank, lora->alpha, lora->num_matrices, lora_params(model) / 1e6);
     return 0;
 }
 
-size_t lora_params(const Model *M)
+size_t lora_params(const Model *model)
 {
-    size_t n = 0;
-    const Lora *Lr = M->lora;
-    if (!Lr)
-        return 0;
-    for (int k = 0; k < Lr->nm; k++)
-        n += (size_t)Lr->r * (Lr->m[k].in + Lr->m[k].out);
-    return n;
+    size_t total = 0; const Lora *lora = model->lora; if (!lora) return 0;
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++) total += (size_t)lora->rank * (lora->matrices[matrix_num].in_dim + lora->matrices[matrix_num].out_dim);
+    return total;
 }
-int lora_rank(const Model *M) { return M->lora ? M->lora->r : 0; }
+int lora_rank(const Model *model) { return model->lora ? model->lora->rank : 0; }
 
 /* Forget the Adam moments (called at the start of every train_steps / teach_pair, like the normal optimizer). */
-void lora_reset_opt(Model *M)
+void lora_reset_opt(Model *model)
 {
-    Lora *Lr = M->lora;
-    if (!Lr)
-        return;
-    for (int k = 0; k < Lr->nm; k++)
+    Lora *lora = model->lora; if (!lora) return;
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++)
     {
-        LMat *m = &Lr->m[k];
-        size_t na = (size_t)Lr->r * m->in, nb = (size_t)m->out * Lr->r;
-        memset(m->mA, 0, na * sizeof(real));
-        memset(m->vA, 0, na * sizeof(real));
-        memset(m->mB, 0, nb * sizeof(real));
-        memset(m->vB, 0, nb * sizeof(real));
+        LMat *mat = &lora->matrices[matrix_num]; size_t down_size = (size_t)lora->rank * mat->in_dim, up_size = (size_t)mat->out_dim * lora->rank;
+        memset(mat->down_mean, 0, down_size * sizeof(real)); memset(mat->down_variance, 0, down_size * sizeof(real)); memset(mat->up_mean, 0, up_size * sizeof(real)); memset(mat->up_variance, 0, up_size * sizeof(real));
     }
 }
 
 /* Gradients of A and B from dW (see the header): dB = s dW A^T, dA = s B^T dW. */
-static void mat_grads(LMat *m, int r, real s)
+static void mat_grads(LMat *mat, int rank, real scale)
 {
 #ifdef HAVE_BLAS
-    sgpt_gemm(CblasNoTrans, CblasTrans, m->out, r, m->in,
-              s, m->dW, m->in, m->A, m->in, (real)0.0, m->gB, r);
-    sgpt_gemm(CblasTrans, CblasNoTrans, r, m->in, m->out,
-              s, m->B, r, m->dW, m->in, (real)0.0, m->gA, m->in);
+    sgpt_gemm(CblasNoTrans, CblasTrans, mat->out_dim, rank, mat->in_dim,
+              scale, mat->weight_grad, mat->in_dim, mat->down, mat->in_dim, (real)0.0, mat->grad_up, rank);
+    sgpt_gemm(CblasTrans, CblasNoTrans, rank, mat->in_dim, mat->out_dim,
+              scale, mat->up, rank, mat->weight_grad, mat->in_dim, (real)0.0, mat->grad_down, mat->in_dim);
 #else
-#pragma omp parallel for schedule(static)
-    for (int o = 0; o < m->out; o++)
+    #pragma omp parallel for schedule(static)
+    for (int out_row = 0; out_row < mat->out_dim; out_row++)
     {
-        const real *dw = m->dW + (size_t)o * m->in;
-        for (int k = 0; k < r; k++)
+        const real *grad_row = mat->weight_grad + (size_t)out_row * mat->in_dim;
+        for (int t = 0; t < rank; t++)
         {
-            const real *a = m->A + (size_t)k * m->in;
-            double acc = 0;
-            for (int i = 0; i < m->in; i++)
-                acc += (double)dw[i] * a[i];
-            m->gB[(size_t)o * r + k] = s * (real)acc;
+            const real *down_row = mat->down + (size_t)t * mat->in_dim; double total = 0;
+            for (int i = 0; i < mat->in_dim; i++) total += (double)grad_row[i] * down_row[i];
+            mat->grad_up[(size_t)out_row * rank + t] = scale * (real)total;
         }
     }
-#pragma omp parallel for schedule(static)
-    for (int k = 0; k < r; k++)
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < rank; t++)
     {
-        real *ga = m->gA + (size_t)k * m->in;
-        for (int i = 0; i < m->in; i++)
-            ga[i] = 0;
-        for (int o = 0; o < m->out; o++)
+        real *grad_down_row = mat->grad_down + (size_t)t * mat->in_dim; for (int i = 0; i < mat->in_dim; i++) grad_down_row[i] = 0;
+        for (int out_row = 0; out_row < mat->out_dim; out_row++)
         {
-            real sb = s * m->B[(size_t)o * r + k];
-            if (sb == 0)
-                continue;
-            const real *dw = m->dW + (size_t)o * m->in;
-            for (int i = 0; i < m->in; i++)
-                ga[i] += sb * dw[i];
+            real scaled_up = scale * mat->up[(size_t)out_row * rank + t]; if (scaled_up == 0) continue;
+            const real *grad_row = mat->weight_grad + (size_t)out_row * mat->in_dim;
+            for (int i = 0; i < mat->in_dim; i++) grad_down_row[i] += scaled_up * grad_row[i];
         }
     }
 #endif
 }
 
 /* Gradients of A and B only (no update): used by the self test. */
-void lora_grads(Model *M)
+void lora_grads(Model *model)
 {
-    Lora *Lr = M->lora;
-    real s = (real)(Lr->alpha / Lr->r);
-    for (int k = 0; k < Lr->nm; k++)
-        mat_grads(&Lr->m[k], Lr->r, s);
+    Lora *lora = model->lora; real scale = (real)(lora->alpha / lora->rank);
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++) mat_grads(&lora->matrices[matrix_num], lora->rank, scale);
 }
 /* Recompute M->params from W0, A, B (after changing A or B, loading, or turning LoRA on). */
-void lora_apply(Model *M)
+void lora_apply(Model *model)
 {
-    Lora *Lr = M->lora;
-    real s = (real)(Lr->alpha / Lr->r);
-    for (int k = 0; k < Lr->nm; k++)
-        mat_apply(&Lr->m[k], Lr->r, s);
+    Lora *lora = model->lora; real scale = (real)(lora->alpha / lora->rank);
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++) mat_apply(&lora->matrices[matrix_num], lora->rank, scale);
 }
 
 /* One optimizer step on A and B (replaces adamw_step while LoRA is on). Uses the same Adam constants
  * and global-norm clip as adamw_step, and reports the gradient norm to the training log the same way. */
-void lora_step(Model *M, real lr, int t, real clip)
+void lora_step(Model *model, real lr, int step, real max_norm)
 {
-    Lora *Lr = M->lora;
-    int r = Lr->r;
-    real s = (real)(Lr->alpha / r);
-    double sq = 0;
-    for (int k = 0; k < Lr->nm; k++)
+    Lora *lora = model->lora; int rank = lora->rank; real scale = (real)(lora->alpha / rank);
+    double sum_squares = 0;
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++)
     {
-        LMat *m = &Lr->m[k];
-        mat_grads(m, r, s);
-        size_t na = (size_t)r * m->in, nb = (size_t)m->out * r;
-        for (size_t i = 0; i < na; i++)
-            sq += (double)m->gA[i] * m->gA[i];
-        for (size_t i = 0; i < nb; i++)
-            sq += (double)m->gB[i] * m->gB[i];
+        LMat *mat = &lora->matrices[matrix_num]; mat_grads(mat, rank, scale);
+        size_t down_size = (size_t)rank * mat->in_dim, up_size = (size_t)mat->out_dim * rank;
+        for (size_t i = 0; i < down_size; i++) sum_squares += (double)mat->grad_down[i] * mat->grad_down[i];
+        for (size_t i = 0; i < up_size; i++) sum_squares += (double)mat->grad_up[i] * mat->grad_up[i];
     }
-    real norm = sqrt((real)sq), coef = (clip > 0 && norm > clip) ? clip / norm : 1;
-    opt_gnorm = (double)norm;
-    if (opt_gnorm > opt_gmax)
-        opt_gmax = opt_gnorm;
-    opt_steps++;
-    opt_clipped += coef < 1;
-    const real b1 = 0.9, b2 = 0.95, eps = 1e-8;
-    real c1 = 1 - pow(b1, t), c2 = 1 - pow(b2, t);
-    for (int k = 0; k < Lr->nm; k++)
+    real norm = sqrt((real)sum_squares), clip_scale = (max_norm > 0 && norm > max_norm) ? max_norm / norm : 1;
+    opt_gnorm = (double)norm; if (opt_gnorm > opt_gmax) opt_gmax = opt_gnorm; opt_steps++; opt_clipped += clip_scale < 1;
+    const real beta1 = 0.9, beta2 = 0.95, epsilon = 1e-8; real correction1 = 1 - pow(beta1, step), correction2 = 1 - pow(beta2, step);
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++)
     {
-        LMat *m = &Lr->m[k];
-        size_t na = (size_t)r * m->in, nb = (size_t)m->out * r;
-        for (size_t i = 0; i < na; i++)
+        LMat *mat = &lora->matrices[matrix_num]; size_t down_size = (size_t)rank * mat->in_dim, up_size = (size_t)mat->out_dim * rank;
+        for (size_t i = 0; i < down_size; i++)
         {
-            real g = m->gA[i] * coef;
-            m->mA[i] = b1 * m->mA[i] + (1 - b1) * g;
-            m->vA[i] = b2 * m->vA[i] + (1 - b2) * g * g;
-            m->A[i] -= lr * ((m->mA[i] / c1) / (sqrt(m->vA[i] / c2) + eps));
+            real grad = mat->grad_down[i] * clip_scale; mat->down_mean[i] = beta1 * mat->down_mean[i] + (1 - beta1) * grad; mat->down_variance[i] = beta2 * mat->down_variance[i] + (1 - beta2) * grad * grad;
+            mat->down[i] -= lr * ((mat->down_mean[i] / correction1) / (sqrt(mat->down_variance[i] / correction2) + epsilon));
         }
-        for (size_t i = 0; i < nb; i++)
+        for (size_t i = 0; i < up_size; i++)
         {
-            real g = m->gB[i] * coef;
-            m->mB[i] = b1 * m->mB[i] + (1 - b1) * g;
-            m->vB[i] = b2 * m->vB[i] + (1 - b2) * g * g;
-            m->B[i] -= lr * ((m->mB[i] / c1) / (sqrt(m->vB[i] / c2) + eps));
+            real grad = mat->grad_up[i] * clip_scale; mat->up_mean[i] = beta1 * mat->up_mean[i] + (1 - beta1) * grad; mat->up_variance[i] = beta2 * mat->up_variance[i] + (1 - beta2) * grad * grad;
+            mat->up[i] -= lr * ((mat->up_mean[i] / correction1) / (sqrt(mat->up_variance[i] / correction2) + epsilon));
         }
-        mat_apply(m, r, s);
+        mat_apply(mat, rank, scale);
     }
 }
 
-static void lora_release(Lora *Lr)
+static void lora_release(Lora *lora)
 {
-    for (int k = 0; k < Lr->nm; k++)
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++)
     {
-        LMat *m = &Lr->m[k];
-        free(m->W0);
-        free(m->A);
-        free(m->B);
-        free(m->gA);
-        free(m->gB);
-        free(m->mA);
-        free(m->vA);
-        free(m->mB);
-        free(m->vB);
+        LMat *mat = &lora->matrices[matrix_num]; free(mat->base_weight); free(mat->down); free(mat->up); free(mat->grad_down); free(mat->grad_up); free(mat->down_mean); free(mat->down_variance); free(mat->up_mean); free(mat->up_variance);
     }
-    free(Lr);
+    free(lora);
 }
 /* Free the adapter and keep the weights as they are now (the correction becomes a permanent part of the model). */
-void lora_merge(Model *M)
+void lora_merge(Model *model)
 {
-    if (!M->lora)
-        return;
-    lora_release(M->lora);
-    M->lora = NULL;
+    if (!model->lora) return;
+    lora_release(model->lora); model->lora = NULL;
 }
 /* Free the adapter AND restore the original base weights: the model is as it was before LoRA was turned on. */
-void lora_disable(Model *M)
+void lora_disable(Model *model)
 {
-    Lora *Lr = M->lora;
-    if (!Lr)
-        return;
-    for (int k = 0; k < Lr->nm; k++)
-        memcpy(Lr->m[k].W, Lr->m[k].W0, (size_t)Lr->m[k].out * Lr->m[k].in * sizeof(real));
-    lora_release(Lr);
-    M->lora = NULL;
+    Lora *lora = model->lora; if (!lora) return;
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++) memcpy(lora->matrices[matrix_num].weight, lora->matrices[matrix_num].base_weight, (size_t)lora->matrices[matrix_num].out_dim * lora->matrices[matrix_num].in_dim * sizeof(real));
+    lora_release(lora); model->lora = NULL;
 }
-void lora_free(Model *M)
-{
-    if (M->lora)
-    {
-        lora_release(M->lora);
-        M->lora = NULL;
-    }
-}
+void lora_free(Model *model) { if (model->lora) { lora_release(model->lora); model->lora = NULL; } }
 
 /* Save A and B (not the base) to a small file. Returns 0 on success. */
-int lora_save(const Model *M, const char *path)
+int lora_save(const Model *model, const char *path)
 {
-    const Lora *Lr = M->lora;
-    if (!Lr)
-        return 1;
-    FILE *f = fopen(path, "wb");
-    if (!f)
-        return 1;
-    int h[4] = {Lr->r, Lr->L, (int)Lr->C, (int)sizeof(real)};
-    uint64_t hash = base_hash(Lr);
-    fwrite("LORA1\0\0\0", 1, 8, f);
-    fwrite(h, sizeof h, 1, f);
-    fwrite(&Lr->alpha, sizeof(double), 1, f);
-    fwrite(&hash, sizeof hash, 1, f);
-    for (int k = 0; k < Lr->nm; k++)
+    const Lora *lora = model->lora; if (!lora) return 1;
+    FILE *file = fopen(path, "wb"); if (!file) return 1;
+    int header[4] = { lora->rank, lora->num_layers, (int)lora->embed_dim, (int)sizeof(real) }; uint64_t hash = base_hash(lora);
+    fwrite("LORA1\0\0\0", 1, 8, file); fwrite(header, sizeof header, 1, file); fwrite(&lora->alpha, sizeof(double), 1, file); fwrite(&hash, sizeof hash, 1, file);
+    for (int matrix_num = 0; matrix_num < lora->num_matrices; matrix_num++)
     {
-        const LMat *m = &Lr->m[k];
-        fwrite(m->A, sizeof(real), (size_t)Lr->r * m->in, f);
-        fwrite(m->B, sizeof(real), (size_t)m->out * Lr->r, f);
+        const LMat *mat = &lora->matrices[matrix_num];
+        fwrite(mat->down, sizeof(real), (size_t)lora->rank * mat->in_dim, file); fwrite(mat->up, sizeof(real), (size_t)mat->out_dim * lora->rank, file);
     }
-    int bad = ferror(f);
-    fclose(f);
-    return bad;
+    int failed = ferror(file); fclose(file); return failed;
 }
 
 /* Load an adapter onto the current model (turns LoRA on with the file's rank). The current weights become
  * the base W0, so load it onto the same base it was trained on; a different base gets a warning. 0 = ok. */
-int lora_load(Model *M, const char *path, char *err, size_t errn)
+int lora_load(Model *model, const char *path, char *error, size_t error_size)
 {
-    if (M->lora)
+    if (model->lora) { snprintf(error, error_size, "LoRA is already on (/lora off first)"); return 1; }
+    FILE *file = fopen(path, "rb"); if (!file) { snprintf(error, error_size, "cannot open %s", path); return 1; }
+    char magic[8]; int header[4]; double alpha; uint64_t hash;
+    if (fread(magic, 1, 8, file) != 8 || memcmp(magic, "LORA1", 5) || fread(header, sizeof header, 1, file) != 1 || fread(&alpha, sizeof alpha, 1, file) != 1 || fread(&hash, sizeof hash, 1, file) != 1)
+    { fclose(file); snprintf(error, error_size, "%s is not a LoRA file", path); return 1; }
+    if (header[1] != model->config.num_layers || header[2] != model->config.embed_dim || header[3] != (int)sizeof(real))
+    { fclose(file); snprintf(error, error_size, "adapter is for %d layers, width %d (this model: %d, %d)", header[1], header[2], model->config.num_layers, model->config.embed_dim); return 1; }
+    if (lora_enable(model, header[0], alpha)) { fclose(file); snprintf(error, error_size, "cannot enable LoRA"); return 1; }
+    Lora *lora = model->lora; int ok = 1;
+    for (int matrix_num = 0; matrix_num < lora->num_matrices && ok; matrix_num++)
     {
-        snprintf(err, errn, "LoRA is already on (/lora off first)");
-        return 1;
+        LMat *mat = &lora->matrices[matrix_num];
+        ok = fread(mat->down, sizeof(real), (size_t)lora->rank * mat->in_dim, file) == (size_t)lora->rank * mat->in_dim && fread(mat->up, sizeof(real), (size_t)mat->out_dim * lora->rank, file) == (size_t)mat->out_dim * lora->rank;
     }
-    FILE *f = fopen(path, "rb");
-    if (!f)
-    {
-        snprintf(err, errn, "cannot open %s", path);
-        return 1;
-    }
-    char magic[8];
-    int h[4];
-    double alpha;
-    uint64_t hash;
-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "LORA1", 5) || fread(h, sizeof h, 1, f) != 1 || fread(&alpha, sizeof alpha, 1, f) != 1 || fread(&hash, sizeof hash, 1, f) != 1)
-    {
-        fclose(f);
-        snprintf(err, errn, "%s is not a LoRA file", path);
-        return 1;
-    }
-    if (h[1] != M->c.L || h[2] != M->c.C || h[3] != (int)sizeof(real))
-    {
-        fclose(f);
-        snprintf(err, errn, "adapter is for %d layers, width %d (this model: %d, %d)", h[1], h[2], M->c.L, M->c.C);
-        return 1;
-    }
-    if (lora_enable(M, h[0], alpha))
-    {
-        fclose(f);
-        snprintf(err, errn, "cannot enable LoRA");
-        return 1;
-    }
-    Lora *Lr = M->lora;
-    int ok = 1;
-    for (int k = 0; k < Lr->nm && ok; k++)
-    {
-        LMat *m = &Lr->m[k];
-        ok = fread(m->A, sizeof(real), (size_t)Lr->r * m->in, f) == (size_t)Lr->r * m->in && fread(m->B, sizeof(real), (size_t)m->out * Lr->r, f) == (size_t)m->out * Lr->r;
-    }
-    fclose(f);
-    if (!ok)
-    {
-        lora_disable(M);
-        snprintf(err, errn, "%s is truncated", path);
-        return 1;
-    }
-    if (hash != base_hash(Lr))
-        printf("warning: this adapter was trained on a different base model; the result may be nonsense\n");
-    lora_apply(M);
-    return 0;
+    fclose(file);
+    if (!ok) { lora_disable(model); snprintf(error, error_size, "%s is truncated", path); return 1; }
+    if (hash != base_hash(lora)) printf("warning: this adapter was trained on a different base model; the result may be nonsense\n");
+    lora_apply(model); return 0;
 }
 
 /* ------------------------------------------------------------------ self test */
@@ -424,56 +283,31 @@ int lora_load(Model *M, const char *path, char *err, size_t errn)
  * restores the original weights bit for bit. Returns 0 when everything passes. */
 int lora_selftest(void)
 {
-    Config c = {32, 8, 16, 2, 2, 0, 0, 0};
-    Model M;
-    model_init(&M, &c, 0.1);
-    fill_normal(M.params, M.n, 0.1);
-    int B = 2, T = 8, x[16], y[16];
-    for (int i = 0; i < 16; i++)
+    Config config = { 32, 8, 16, 2, 2, 0, 0, 0 }; Model model; model_init(&model, &config, 0.1); fill_normal(model.params, model.param_count, 0.1);
+    int batch_size = 2, seq_len = 8, inputs[16], targets[16];
+    for (int i = 0; i < 16; i++) { inputs[i] = rnd32() % 32; targets[i] = rnd32() % 32; }
+    real *orig = malloc(model.param_count * sizeof(real)); memcpy(orig, model.params, model.param_count * sizeof(real));
+    lora_enable(&model, 3, 6.0); Lora *lora = model.lora;
+    for (int check = 0; check < lora->num_matrices; check++) fill_normal(lora->matrices[check].up, (size_t)lora->matrices[check].out_dim * lora->rank, 0.3);      /* B = 0 would make dA trivially 0 */
+    lora_apply(&model);
+    Acts acts; acts_alloc(&acts, &config, batch_size, seq_len, 2, 0, 1);
+    forward(&model, &acts, inputs, targets); memset(model.grads, 0, model.param_count * sizeof(real)); backward(&model, &acts, inputs, targets, 0, 1);
+    lora_grads(&model);
+    double epsilon = (sizeof(real) == 8) ? 1e-6 : 1e-2, worst = 0; int failures = 0;
+    for (int check = 0; check < 24; check++)
     {
-        x[i] = rnd32() % 32;
-        y[i] = rnd32() % 32;
+        LMat *mat = &lora->matrices[rnd32() % lora->num_matrices]; int is_down = check & 1;
+        size_t size = is_down ? (size_t)lora->rank * mat->in_dim : (size_t)mat->out_dim * lora->rank, entry = rnd32() % size;
+        real *weight = is_down ? &mat->down[entry] : &mat->up[entry], analytic = is_down ? mat->grad_down[entry] : mat->grad_up[entry], keep = *weight;
+        *weight = keep + epsilon; lora_apply(&model); real loss_plus = forward(&model, &acts, inputs, targets);
+        *weight = keep - epsilon; lora_apply(&model); real loss_minus = forward(&model, &acts, inputs, targets); *weight = keep;
+        double numeric = ((double)loss_plus - (double)loss_minus) / (2 * epsilon), rel_error = fabs(numeric - analytic) / (fabs(numeric) + fabs(analytic) + 1e-9);
+        if (rel_error > worst) worst = rel_error;
+        if (rel_error > ((sizeof(real) == 8) ? 1e-5 : 5e-2) && fabs(numeric - analytic) > 1e-7) failures++;
     }
-    real *orig = malloc(M.n * sizeof(real));
-    memcpy(orig, M.params, M.n * sizeof(real));
-    lora_enable(&M, 3, 6.0);
-    Lora *Lr = M.lora;
-    for (int k = 0; k < Lr->nm; k++)
-        fill_normal(Lr->m[k].B, (size_t)Lr->m[k].out * Lr->r, 0.3); /* B = 0 would make dA trivially 0 */
-    lora_apply(&M);
-    Acts a;
-    acts_alloc(&a, &c, B, T, 2, 0, 1);
-    forward(&M, &a, x, y);
-    memset(M.grads, 0, M.n * sizeof(real));
-    backward(&M, &a, x, y, 0, 1);
-    lora_grads(&M);
-    double eps = (sizeof(real) == 8) ? 1e-6 : 1e-2, worst = 0;
-    int bad = 0;
-    for (int k = 0; k < 24; k++)
-    {
-        LMat *m = &Lr->m[rnd32() % Lr->nm];
-        int isA = k & 1;
-        size_t n = isA ? (size_t)Lr->r * m->in : (size_t)m->out * Lr->r, j = rnd32() % n;
-        real *p = isA ? &m->A[j] : &m->B[j], ana = isA ? m->gA[j] : m->gB[j], keep = *p;
-        *p = keep + eps;
-        lora_apply(&M);
-        real lp = forward(&M, &a, x, y);
-        *p = keep - eps;
-        lora_apply(&M);
-        real lm = forward(&M, &a, x, y);
-        *p = keep;
-        double num = ((double)lp - (double)lm) / (2 * eps), rel = fabs(num - ana) / (fabs(num) + fabs(ana) + 1e-9);
-        if (rel > worst)
-            worst = rel;
-        if (rel > ((sizeof(real) == 8) ? 1e-5 : 5e-2) && fabs(num - ana) > 1e-7)
-            bad++;
-    }
-    printf("[lora] gradient check: worst relative error %.2e, %d bad\n", worst, bad);
-    lora_disable(&M);
-    int same = memcmp(orig, M.params, M.n * sizeof(real)) == 0;
+    printf("[lora] gradient check: worst relative error %.2e, %d bad\n", worst, failures);
+    lora_disable(&model); int same = memcmp(orig, model.params, model.param_count * sizeof(real)) == 0;
     printf("[lora] /lora off restores the base weights exactly: %s\n", same ? "yes" : "NO");
-    acts_free(&a);
-    free(orig);
-    model_free(&M);
-    return bad != 0 || !same;
+    acts_free(&acts); free(orig); model_free(&model);
+    return failures != 0 || !same;
 }

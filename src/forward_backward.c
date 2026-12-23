@@ -8,7 +8,7 @@
  * ======================= FORWARD PASS (forward) =======================
  * Input: tok [B*T] token ids (and tgt [B*T], the next token at every position).
  *
- *  1. Embedding lookup:  x0[n] = wte[tok[n]]                          [N][C]
+ *  1. Embedding lookup:  x0[n] = token_embedding[tok[n]]                          [N][C]
  *  2. For each layer l (a pre-LN transformer block), with x the residual stream:
  *       h1   = LayerNorm(x)                 (ln1)                      [N][C]
  *       qkv  = h1 Wqkv^T + bqkv                                        [N][3C]  (q|k|v)
@@ -18,14 +18,14 @@
  *       y    = Attention(q,k,v)             per head: softmax(q k^T / sqrt(hs)) v, causal
  *                                           (and sparse if configured), hs = C/NH   [N][C]
  *       ap   = y Wap^T + bap                output projection                      [N][C]
- *       x2   = x + ap                       residual add (res2)
+ *       x2   = x + ap                       residual add (after_attn)
  *       h2   = LayerNorm(x2)                (ln2)
- *       fch  = h2 Wfc^T + bfc               MLP up-projection to 4C                [N][4C]
- *       fchg = act(fch)                     per-unit activation (GELU or mixed)
- *       fp   = fchg Wfp^T + bfp             down-projection back to C              [N][C]
- *       x3   = x2 + fp                      residual add (res3), input of next layer
+ *       mlp_hidden  = h2 Wfc^T + bfc               MLP up-projection to 4C                [N][4C]
+ *       mlp_activated = act(mlp_hidden)                     per-unit activation (GELU or mixed)
+ *       fp   = mlp_activated Wfp^T + bfp             down-projection back to C              [N][C]
+ *       x3   = x2 + fp                      residual add (block_out), input of next layer
  *  3. Final LayerNorm:  xf = LN(x_L)                                   [N][C]
- *  4. Logits = xf wte^T                     (weight tying: the embedding matrix doubles as
+ *  4. Logits = xf token_embedding^T                     (weight tying: the embedding matrix doubles as
  *                                           the output head, no bias)  [N][V]
  *  5. Softmax per row: p_i = exp(z_i - max z) / sum_j exp(z_j - max z)
  *     (subtracting the max avoids overflow and does not change the result).
@@ -51,13 +51,13 @@
  *    only one micro-batch of activations is in memory at a time.
  *  - Residual connections: x3 = x2 + fp means dL/dx2 = dL/dx3 (passes straight through)
  *    PLUS the gradient coming back through the MLP branch. The code keeps the stream
- *    gradient in `dres`; each branch computes its own gradient and the layernorm_backward
- *    ACCUMULATES it into dres, which is exactly "gradient splits at a fork, and sums at the
+ *    gradient in `grad_residual`; each branch computes its own gradient and the layernorm_backward
+ *    ACCUMULATES it into grad_residual, which is exactly "gradient splits at a fork, and sums at the
  *    join in reverse". This also is why deep nets train: the identity path carries gradient
  *    unchanged all the way down.
- *  - The tied matrix wte receives gradient twice: from the output head (here, first) and
+ *  - The tied matrix token_embedding receives gradient twice: from the output head (here, first) and
  *    from the embedding lookup (encoder_backward, last).
- *  - Backward STOPS at layer first_train (progressive stacking): frozen layers below it
+ *  - Backward STOPS at layer first_trained_layer (progressive stacking): frozen layers below it
  *    need no weight gradients, and the embedding (if frozen) none either, so the whole
  *    lower part of the network is skipped. Their activations don't need to be stored either.
  */
@@ -65,138 +65,112 @@
 
 /* ------------------------------------------------------------------ forward / backward */
 /* Build the Sparse descriptor and check the activation buffers were sized for this attention pattern. */
-static Sparse sparse_of(const Config *c, const Acts *a)
+static Sparse sparse_of(const Config *config, const Acts *acts)
 {
-    Sparse sp = {c->win, c->stride, c->sink, a->km};
-    if (a->km < sparse_km(a->T, c->win, c->stride, c->sink))
-    { /* attention rows would overflow */
-        fprintf(stderr, "internal error: activation buffers were allocated for a different attention pattern\n");
-        abort();
+    Sparse sp = { config->window, config->stride, config->sink_count, acts->max_keys };
+    if (acts->max_keys < sparse_km(acts->seq_len, config->window, config->stride, config->sink_count))
+    {      /* attention rows would overflow */
+        fprintf(stderr, "internal error: activation buffers were allocated for a different attention pattern\n"); abort();
     }
     return sp;
 }
 /* Runs the network on a batch and returns the mean cross-entropy loss (0 if tgt is NULL,
  * e.g. when only logits are wanted). Fills a->la[*], a->logits and a->probs for backward. */
-real forward(Model *M, Acts *a, const int *tok, const int *tgt)
+real forward(Model *model, Acts *acts, const int *tokens, const int *targets)
 {
-    const Config *c = &M->c;
-    const Ptrs *P = &M->P;
-    int B = a->B, T = a->T, C = c->C, V = c->V, NH = c->NH, BT = B * T;
-    Sparse sp = sparse_of(c, a);
-    encoder_forward(a->enc, tok, P->wte, B, T, C);
-    real *inp = a->enc; /* residual stream entering layer l */
-    for (int l = 0; l < a->n_act; l++)
-    {                            /* only the active depth runs */
-        LayerActs *L = a->la[l]; /* frozen layers all share one scratch */
-        layernorm_forward(L->ln1, L->ln1m, L->ln1r, inp, P->l[l].ln1w, P->l[l].ln1b, BT, C);
-        matmul_forward(L->qkv, L->ln1, P->l[l].qkvw, P->l[l].qkvb, BT, C, 3 * C);
-        rope_rows(L->qkv, B, T, C, NH, M->rcos, M->rsin, 1); /* q and k now carry their position */
-        attention_forward(L->atty, L->att, L->qkv, B, T, C, NH, sp);
-        matmul_forward(L->ap, L->atty, P->l[l].apw, P->l[l].apb, BT, C, C);
-        residual_forward(L->res2, inp, L->ap, (size_t)BT * C); /* last use of inp: scratch aliasing is safe */
-        layernorm_forward(L->ln2, L->ln2m, L->ln2r, L->res2, P->l[l].ln2w, P->l[l].ln2b, BT, C);
-        matmul_forward(L->fch, L->ln2, P->l[l].fcw, P->l[l].fcb, BT, C, 4 * C);
-        act_forward(L->fchg, L->fch, BT, 4 * C, M->act);
-        if (M->abl_l == l) /* analysis: silence one hidden unit */
-            for (int n = 0; n < BT; n++)
-                L->fchg[(size_t)n * 4 * C + M->abl_j] = 0;
-        matmul_forward(L->fp, L->fchg, P->l[l].fpw, P->l[l].fpb, BT, 4 * C, C);
-        residual_forward(L->res3, L->res2, L->fp, (size_t)BT * C);
-        inp = L->res3;
+    const Config *config = &model->config; const Ptrs *weights = &model->weights;
+    int batch_size = acts->batch_size, seq_len = acts->seq_len, embed_dim = config->embed_dim, vocab_size = config->vocab_size, num_heads = config->num_heads, num_positions = batch_size * seq_len;
+    Sparse sp = sparse_of(config, acts);
+    encoder_forward(acts->embedded, tokens, weights->token_embedding, batch_size, seq_len, embed_dim);
+    real *layer_input = acts->embedded;                                     /* residual stream entering layer l */
+    for (int layer = 0; layer < acts->active_layers; layer++)
+    {                    /* only the active depth runs */
+        LayerActs *layer_acts = acts->layer[layer];                            /* frozen layers all share one scratch */
+        layernorm_forward(layer_acts->attn_norm_out, layer_acts->attn_norm_mean, layer_acts->attn_norm_inv_std, layer_input, weights->layers[layer].attn_norm_gain, weights->layers[layer].attn_norm_bias, num_positions, embed_dim);
+        matmul_forward(layer_acts->qkv, layer_acts->attn_norm_out, weights->layers[layer].qkv_weight, weights->layers[layer].qkv_bias, num_positions, embed_dim, 3 * embed_dim);
+        rope_rows(layer_acts->qkv, batch_size, seq_len, embed_dim, num_heads, model->rope_cos, model->rope_sin, 1);       /* q and k now carry their position */
+        attention_forward(layer_acts->attn_mix, layer_acts->attn_probs, layer_acts->qkv, batch_size, seq_len, embed_dim, num_heads, sp);
+        matmul_forward(layer_acts->attn_proj_out, layer_acts->attn_mix, weights->layers[layer].attn_proj_weight, weights->layers[layer].attn_proj_bias, num_positions, embed_dim, embed_dim);
+        residual_forward(layer_acts->after_attn, layer_input, layer_acts->attn_proj_out, (size_t)num_positions * embed_dim);   /* last use of inp: scratch aliasing is safe */
+        layernorm_forward(layer_acts->mlp_norm_out, layer_acts->mlp_norm_mean, layer_acts->mlp_norm_inv_std, layer_acts->after_attn, weights->layers[layer].mlp_norm_gain, weights->layers[layer].mlp_norm_bias, num_positions, embed_dim);
+        matmul_forward(layer_acts->mlp_hidden, layer_acts->mlp_norm_out, weights->layers[layer].mlp_up_weight, weights->layers[layer].mlp_up_bias, num_positions, embed_dim, 4 * embed_dim);
+        act_forward(layer_acts->mlp_activated, layer_acts->mlp_hidden, num_positions, 4 * embed_dim, model->activation_ids);
+        if (model->ablate_layer == layer)                                   /* analysis: silence one hidden unit */
+            for (int position = 0; position < num_positions; position++) layer_acts->mlp_activated[(size_t)position * 4 * embed_dim + model->ablate_unit] = 0;
+        matmul_forward(layer_acts->mlp_out, layer_acts->mlp_activated, weights->layers[layer].mlp_down_weight, weights->layers[layer].mlp_down_bias, num_positions, 4 * embed_dim, embed_dim);
+        residual_forward(layer_acts->block_out, layer_acts->after_attn, layer_acts->mlp_out, (size_t)num_positions * embed_dim);
+        layer_input = layer_acts->block_out;
     }
-    a->last = inp; /* remember x_L for backward */
-    layernorm_forward(a->lnf, a->lnfm, a->lnfr, inp, P->lnfw, P->lnfb, BT, C);
-    matmul_forward(a->logits, a->lnf, P->wte, NULL, BT, C, V); /* tied output head */
-    if (!tgt)
-        return 0;
-    real loss = 0;
-    int nv = 0; /* softmax + cross-entropy, row by row */
-    for (int n = 0; n < BT; n++)
+    acts->last_block_out = layer_input;                                           /* remember x_L for backward */
+    layernorm_forward(acts->final_norm_out, acts->final_norm_mean, acts->final_norm_inv_std, layer_input, weights->final_norm_gain, weights->final_norm_bias, num_positions, embed_dim);
+    matmul_forward(acts->logits, acts->final_norm_out, weights->token_embedding, NULL, num_positions, embed_dim, vocab_size);     /* tied output head */
+    if (!targets) return 0;
+    real loss = 0; int num_targets = 0;                               /* softmax + cross-entropy, row by row */
+    for (int position = 0; position < num_positions; position++)
     {
-        if (tgt[n] < 0)
-            continue; /* target -1 = "do not train on this position" (answer-only loss) */
-        nv++;
-        const real *x = a->logits + (size_t)n * V;
-        real *pr = a->probs + (size_t)n * V, mx = x[0], sum = 0;
-        for (int i = 1; i < V; i++)
-            if (x[i] > mx)
-                mx = x[i];
-        for (int i = 0; i < V; i++)
+        if (targets[position] < 0) continue;                            /* target -1 = "do not train on this position" (answer-only loss) */
+        num_targets++;
+        const real *logits_row = acts->logits + (size_t)position * vocab_size; real *probs_row = acts->probs + (size_t)position * vocab_size, max_logit = logits_row[0], total = 0;
+        for (int i = 1; i < vocab_size; i++) if (logits_row[i] > max_logit) max_logit = logits_row[i];
+        for (int i = 0; i < vocab_size; i++)
         {
-            pr[i] = exp(x[i] - mx);
-            sum += pr[i];
+            probs_row[i] = exp(logits_row[i] - max_logit); total += probs_row[i];
         }
-        for (int i = 0; i < V; i++)
-            pr[i] /= sum;
-        loss -= log(pr[tgt[n]]);
+        for (int i = 0; i < vocab_size; i++) probs_row[i] /= total;
+        loss -= log(probs_row[targets[position]]);
     }
-    return nv ? loss / nv : 0; /* mean over the positions that count (all of them normally) */
+    return num_targets ? loss / num_targets : 0;                               /* mean over the positions that count (all of them normally) */
 }
 
 /* Gradients ACCUMULATE (+=) into M->grads (caller zeroes them once per optimizer step).
  * Must follow a forward() on the same Acts and batch: it consumes the cached activations and
- * destroys a->probs. Stops at layer first_train; embeddings only if train_emb.
+ * destroys a->probs. Stops at layer first_trained_layer; embeddings only if train_emb.
  * gscale scales the whole gradient (1/accum for gradient accumulation). */
-void backward(Model *M, Acts *a, const int *tok, const int *tgt, int train_emb, real gscale)
+void backward(Model *model, Acts *acts, const int *tokens, const int *targets, int train_embedding, real grad_scale)
 {
-    const Config *c = &M->c;
-    const Ptrs *P = &M->P, *G = &M->G;
-    int B = a->B, T = a->T, C = c->C, V = c->V, NH = c->NH, BT = B * T, ft = a->first_train;
-    Sparse sp = sparse_of(c, a);
-    int nv = 0;
-    for (int n = 0; n < BT; n++)
-        nv += tgt[n] >= 0;
-    if (nv == 0)
-        nv = 1;
-    for (int n = 0; n < BT; n++)
-    { /* dlogits = (p - onehot) / (number of counted positions); masked rows get 0 */
-        real *pr = a->probs + (size_t)n * V;
-        if (tgt[n] < 0)
-        {
-            memset(pr, 0, (size_t)V * sizeof(real));
-            continue;
-        }
+    const Config *config = &model->config; const Ptrs *weights = &model->weights, *grads = &model->weight_grads;
+    int batch_size = acts->batch_size, seq_len = acts->seq_len, embed_dim = config->embed_dim, vocab_size = config->vocab_size, num_heads = config->num_heads, num_positions = batch_size * seq_len, first_trained = acts->first_trained_layer;
+    Sparse sp = sparse_of(config, acts);
+    int num_targets = 0; for (int position = 0; position < num_positions; position++) num_targets += targets[position] >= 0;
+    if (num_targets == 0) num_targets = 1;
+    for (int position = 0; position < num_positions; position++)
+    {                                   /* dlogits = (p - onehot) / (number of counted positions); masked rows get 0 */
+        real *probs_row = acts->probs + (size_t)position * vocab_size;
+        if (targets[position] < 0) { memset(probs_row, 0, (size_t)vocab_size * sizeof(real)); continue; }
         /* self-distillation: the gradient of lam * KL(teacher || student) w.r.t. the logits is lam * (p - q), so together with the
          * cross-entropy term the row becomes (1 + lam) p - lam q - onehot (see distill.c) */
-        if (a->tq && a->lam > 0 && n / T >= a->lam_row0)
+        if (acts->teacher_probs && acts->distill_weight > 0 && position / seq_len >= acts->distill_first_row)
         {
-            const real *q = a->tq + (size_t)n * V;
-            for (int i = 0; i < V; i++)
-                pr[i] = pr[i] * (1 + a->lam) - a->lam * q[i];
+            const real *teacher_row = acts->teacher_probs + (size_t)position * vocab_size;
+            for (int i = 0; i < vocab_size; i++) probs_row[i] = probs_row[i] * (1 + acts->distill_weight) - acts->distill_weight * teacher_row[i];
         }
-        for (int i = 0; i < V; i++)
-            pr[i] *= gscale / nv;
-        pr[tgt[n]] -= gscale / nv;
+        for (int i = 0; i < vocab_size; i++) probs_row[i] *= grad_scale / num_targets;
+        probs_row[targets[position]] -= grad_scale / num_targets;
     }
-    /* dlnf receives the gradient of the final LN output; a NULL dW (train_emb = 0) skips the wte gradient */
-    memset(a->dlnf, 0, sizeof(real) * BT * C);
-    memset(a->dres, 0, sizeof(real) * BT * C);
-    matmul_backward(a->dlnf, train_emb ? G->wte : NULL, NULL, a->probs, a->lnf, P->wte, BT, C, V);
-    layernorm_backward(a->dres, G->lnfw, G->lnfb, a->dlnf, a->last, P->lnfw, a->lnfm, a->lnfr, BT, C);
-    for (int l = a->n_act - 1; l >= ft; l--)
-    { /* reverse order; stop at first new block */
-        LayerActs *L = a->la[l];
-        real *inp = (l == 0) ? a->enc : a->la[l - 1]->res3;
-        /* --- MLP branch: dres is the gradient at the block output x3 --- */
-        memset(a->dfchg, 0, sizeof(real) * BT * 4 * C);
-        memset(a->dln2, 0, sizeof(real) * BT * C);
-        matmul_backward(a->dfchg, G->l[l].fpw, G->l[l].fpb, a->dres, L->fchg, P->l[l].fpw, BT, 4 * C, C);
-        memset(a->dfch, 0, sizeof(real) * BT * 4 * C);
-        act_backward(a->dfch, L->fch, a->dfchg, BT, 4 * C, M->act);
-        matmul_backward(a->dln2, G->l[l].fcw, G->l[l].fcb, a->dfch, L->ln2, P->l[l].fcw, BT, C, 4 * C);
-        layernorm_backward(a->dres, G->l[l].ln2w, G->l[l].ln2b, a->dln2, L->res2, P->l[l].ln2w, L->ln2m, L->ln2r, BT, C);
-        /* --- attention branch: dres is now the gradient at x2 (residual path + MLP path summed) --- */
-        memset(a->datty, 0, sizeof(real) * BT * C);
-        memset(a->dqkv, 0, sizeof(real) * BT * 3 * C);
-        memset(a->dln1, 0, sizeof(real) * BT * C);
-        matmul_backward(a->datty, G->l[l].apw, G->l[l].apb, a->dres, L->atty, P->l[l].apw, BT, C, C);
-        attention_backward(a->dqkv, a->datty, L->qkv, L->att, B, T, C, NH, sp);
+    /* grad_final_norm receives the gradient of the final LN output; a NULL dW (train_emb = 0) skips the token_embedding gradient */
+    memset(acts->grad_final_norm, 0, sizeof(real) * num_positions * embed_dim); memset(acts->grad_residual, 0, sizeof(real) * num_positions * embed_dim);
+    matmul_backward(acts->grad_final_norm, train_embedding ? grads->token_embedding : NULL, NULL, acts->probs, acts->final_norm_out, weights->token_embedding, num_positions, embed_dim, vocab_size);
+    layernorm_backward(acts->grad_residual, grads->final_norm_gain, grads->final_norm_bias, acts->grad_final_norm, acts->last_block_out, weights->final_norm_gain, acts->final_norm_mean, acts->final_norm_inv_std, num_positions, embed_dim);
+    for (int layer = acts->active_layers - 1; layer >= first_trained; layer--)
+    {                       /* reverse order; stop at first new block */
+        LayerActs *layer_acts = acts->layer[layer]; real *layer_input = (layer == 0) ? acts->embedded : acts->layer[layer - 1]->block_out;
+        /* --- MLP branch: grad_residual is the gradient at the block output x3 --- */
+        memset(acts->grad_mlp_activated, 0, sizeof(real) * num_positions * 4 * embed_dim); memset(acts->grad_mlp_norm, 0, sizeof(real) * num_positions * embed_dim);
+        matmul_backward(acts->grad_mlp_activated, grads->layers[layer].mlp_down_weight, grads->layers[layer].mlp_down_bias, acts->grad_residual, layer_acts->mlp_activated, weights->layers[layer].mlp_down_weight, num_positions, 4 * embed_dim, embed_dim);
+        memset(acts->grad_mlp_hidden, 0, sizeof(real) * num_positions * 4 * embed_dim);
+        act_backward(acts->grad_mlp_hidden, layer_acts->mlp_hidden, acts->grad_mlp_activated, num_positions, 4 * embed_dim, model->activation_ids);
+        matmul_backward(acts->grad_mlp_norm, grads->layers[layer].mlp_up_weight, grads->layers[layer].mlp_up_bias, acts->grad_mlp_hidden, layer_acts->mlp_norm_out, weights->layers[layer].mlp_up_weight, num_positions, embed_dim, 4 * embed_dim);
+        layernorm_backward(acts->grad_residual, grads->layers[layer].mlp_norm_gain, grads->layers[layer].mlp_norm_bias, acts->grad_mlp_norm, layer_acts->after_attn, weights->layers[layer].mlp_norm_gain, layer_acts->mlp_norm_mean, layer_acts->mlp_norm_inv_std, num_positions, embed_dim);
+        /* --- attention branch: grad_residual is now the gradient at x2 (residual path + MLP path summed) --- */
+        memset(acts->grad_attn_mix, 0, sizeof(real) * num_positions * embed_dim); memset(acts->grad_qkv, 0, sizeof(real) * num_positions * 3 * embed_dim);
+        memset(acts->grad_attn_norm, 0, sizeof(real) * num_positions * embed_dim);
+        matmul_backward(acts->grad_attn_mix, grads->layers[layer].attn_proj_weight, grads->layers[layer].attn_proj_bias, acts->grad_residual, layer_acts->attn_mix, weights->layers[layer].attn_proj_weight, num_positions, embed_dim, embed_dim);
+        attention_backward(acts->grad_qkv, acts->grad_attn_mix, layer_acts->qkv, layer_acts->attn_probs, batch_size, seq_len, embed_dim, num_heads, sp);
         /* RoPE is a rotation; its inverse (transpose) is the rotation by the opposite angle */
-        rope_rows(a->dqkv, B, T, C, NH, M->rcos, M->rsin, -1); /* undo the rotation on dq, dk */
-        matmul_backward(a->dln1, G->l[l].qkvw, G->l[l].qkvb, a->dqkv, L->ln1, P->l[l].qkvw, BT, C, 3 * C);
-        layernorm_backward(a->dres, G->l[l].ln1w, G->l[l].ln1b, a->dln1, inp, P->l[l].ln1w, L->ln1m, L->ln1r, BT, C);
+        rope_rows(acts->grad_qkv, batch_size, seq_len, embed_dim, num_heads, model->rope_cos, model->rope_sin, -1);     /* undo the rotation on dq, dk */
+        matmul_backward(acts->grad_attn_norm, grads->layers[layer].qkv_weight, grads->layers[layer].qkv_bias, acts->grad_qkv, layer_acts->attn_norm_out, weights->layers[layer].qkv_weight, num_positions, embed_dim, 3 * embed_dim);
+        layernorm_backward(acts->grad_residual, grads->layers[layer].attn_norm_gain, grads->layers[layer].attn_norm_bias, acts->grad_attn_norm, layer_input, weights->layers[layer].attn_norm_gain, layer_acts->attn_norm_mean, layer_acts->attn_norm_inv_std, num_positions, embed_dim);
     }
-    /* dres is now dL/dx0: scatter-add each row into the embedding row of its token */
-    if (train_emb)
-        encoder_backward(G->wte, a->dres, tok, B, T, C);
+    /* grad_residual is now dL/dx0: scatter-add each row into the embedding row of its token */
+    if (train_embedding) encoder_backward(grads->token_embedding, acts->grad_residual, tokens, batch_size, seq_len, embed_dim);
 }

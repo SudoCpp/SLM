@@ -2464,13 +2464,13 @@ input vector
 first matrix multiplication
     |
     v
-pre-activation values (fch)
+pre-activation values (mlp_hidden)
     |
     v
 ACTIVATION FUNCTION  <--- this chapter
     |
     v
-activated values (fchg)
+activated values (mlp_activated)
     |
     v
 second matrix multiplication
@@ -2825,7 +2825,7 @@ The `--mixed-act` option does not let the network dynamically choose an activati
 The code uses:
 
 ```c
-activation_id = hidden_unit_index % NACT;
+activation_id = hidden_unit_index % NUM_ACTIVATIONS;
 ```
 
 With six activation functions, the hidden units cycle through:
@@ -2909,7 +2909,7 @@ The symbol $`\odot`$ means element-by-element multiplication.
 
 This is why the code needs both the activation and its derivative. A forward function without a correct backward derivative would produce incorrect weight updates.
 
-The implementation stores the pre-activation values (`fch`) so that `act_d` can calculate the slope at exactly the values used in the forward pass.
+The implementation stores the pre-activation values (`mlp_hidden`) so that `act_d` can calculate the slope at exactly the values used in the forward pass.
 
 ## 17.12 How to compare activation functions fairly
 

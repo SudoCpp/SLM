@@ -15,51 +15,46 @@
 
 /* ------------------------------------------------------------------ optimizer */
 /* Which slices of the flat parameter array get updated at this stage of stacking.
- * ft = first trainable layer, n_act = current depth, train_emb = also train wte.
+ * ft = first trainable layer, active_layers = current depth, train_emb = also train token_embedding.
  * Because every layer's 12 tensors are contiguous (see layout() in model.c), one layer is
- * ONE Range starting at ln1w with length layer_size(). The layers [ft, n_act) are trained;
- * layers below ft (frozen) and layers >= n_act (not yet active, still untouched) are left out.
- * The final layernorm (lnfw then lnfb, 2C numbers, adjacent in memory) is always trained.
- * Returns the number of ranges written to r (at most MAXL + 2). Excluding a range matters:
+ * ONE Range starting at attn_norm_gain with length layer_size(). The layers [ft, active_layers) are trained;
+ * layers below ft (frozen) and layers >= active_layers (not yet active, still untouched) are left out.
+ * The final layernorm (final_norm_gain then final_norm_bias, 2C numbers, adjacent in memory) is always trained.
+ * Returns the number of ranges written to r (at most MAX_LAYERS + 2). Excluding a range matters:
  * adamw_step skips it entirely, so frozen weights stay bit-identical and cost no optimizer work. */
-static Range rg(const real *base, const real *p, size_t len, real lm, int rows, int cols)
+static Range rg(const real *base, const real *start, size_t length, real lr_multiplier, int rows, int cols)
 {
-    return (Range){(size_t)(p - base), len, lm, rows, cols};
+    return (Range){ (size_t)(start - base), length, lr_multiplier, rows, cols };
 }
 
-int trainable_ranges(Model *M, int ft, int n_act, int train_emb, Range *r)
+int trainable_ranges(Model *model, int first_trained, int active_layers, int train_embedding, Range *ranges)
 {
-    int n = 0;
-    const Config *c = &M->c;
-    const real *base = M->params;
-    size_t C = (size_t)c->C;
-    /* layer-wise learning rates: the top layer (n_act-1) and the final layernorm use the full lr, every layer
+    int num_ranges = 0; const Config *config = &model->config; const real *base = model->params; size_t embed_dim = (size_t)config->embed_dim;
+    /* layer-wise learning rates: the top layer (active_layers-1) and the final layernorm use the full lr, every layer
      * below multiplies by layer_decay once more, the embedding matrix is treated as layer "-1" */
-    if (train_emb)
-        r[n++] = rg(base, M->P.wte, (size_t)c->V * C, (real)pow(topt.layer_decay, n_act), 0, 0);
-    for (int l = ft; l < n_act; l++)
+    if (train_embedding) ranges[num_ranges++] = rg(base, model->weights.token_embedding, (size_t)config->vocab_size * embed_dim, (real)pow(train_options.layer_decay, active_layers), 0, 0);
+    for (int layer = first_trained; layer < active_layers; layer++)
     {
-        real lm = (real)pow(topt.layer_decay, n_act - 1 - l);
-        if (!M->optim)
-            r[n++] = rg(base, M->P.l[l].ln1w, layer_size(c), lm, 0, 0); /* AdamW: the whole layer is one range */
+        real lr_multiplier = (real)pow(train_options.layer_decay, active_layers - 1 - layer);
+        if (!model->optimizer) ranges[num_ranges++] = rg(base, model->weights.layers[layer].attn_norm_gain, layer_size(config), lr_multiplier, 0, 0);       /* AdamW: the whole layer is one range */
         else
         {
             /* Muon: the four weight matrices get their own ranges (they are updated as matrices); everything
              * between them (layernorm gains, biases) stays on AdamW. Layer layout, see layout() in model.c:
-             * ln1w ln1b | qkvw | qkvb | apw | apb ln2w ln2b | fcw | fcb | fpw | fpb */
-            r[n++] = rg(base, M->P.l[l].ln1w, 2 * C, lm, 0, 0);
-            r[n++] = rg(base, M->P.l[l].qkvw, 3 * C * C, lm, (int)(3 * C), (int)C);
-            r[n++] = rg(base, M->P.l[l].qkvb, 3 * C, lm, 0, 0);
-            r[n++] = rg(base, M->P.l[l].apw, C * C, lm, (int)C, (int)C);
-            r[n++] = rg(base, M->P.l[l].apb, 3 * C, lm, 0, 0);
-            r[n++] = rg(base, M->P.l[l].fcw, 4 * C * C, lm, (int)(4 * C), (int)C);
-            r[n++] = rg(base, M->P.l[l].fcb, 4 * C, lm, 0, 0);
-            r[n++] = rg(base, M->P.l[l].fpw, 4 * C * C, lm, (int)C, (int)(4 * C));
-            r[n++] = rg(base, M->P.l[l].fpb, C, lm, 0, 0);
+             * attn_norm_gain attn_norm_bias | qkv_weight | qkv_bias | attn_proj_weight | attn_proj_bias mlp_norm_gain mlp_norm_bias | mlp_up_weight | mlp_up_bias | mlp_down_weight | mlp_down_bias */
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].attn_norm_gain, 2 * embed_dim, lr_multiplier, 0, 0);
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].qkv_weight, 3 * embed_dim * embed_dim, lr_multiplier, (int)(3 * embed_dim), (int)embed_dim);
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].qkv_bias, 3 * embed_dim, lr_multiplier, 0, 0);
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].attn_proj_weight, embed_dim * embed_dim, lr_multiplier, (int)embed_dim, (int)embed_dim);
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].attn_proj_bias, 3 * embed_dim, lr_multiplier, 0, 0);
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].mlp_up_weight, 4 * embed_dim * embed_dim, lr_multiplier, (int)(4 * embed_dim), (int)embed_dim);
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].mlp_up_bias, 4 * embed_dim, lr_multiplier, 0, 0);
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].mlp_down_weight, 4 * embed_dim * embed_dim, lr_multiplier, (int)embed_dim, (int)(4 * embed_dim));
+            ranges[num_ranges++] = rg(base, model->weights.layers[layer].mlp_down_bias, embed_dim, lr_multiplier, 0, 0);
         }
     }
-    r[n++] = rg(base, M->P.lnfw, 2 * C, 1, 0, 0);
-    return n;
+    ranges[num_ranges++] = rg(base, model->weights.final_norm_gain, 2 * embed_dim, 1, 0, 0);
+    return num_ranges;
 }
 
 /* ---- Muon ----
@@ -76,77 +71,59 @@ int trainable_ranges(Model *M, int ft, int n_act, int train_emb, Range *r)
  * Frobenius norm so that all singular values start <= 1, and the matrix is turned so that it has fewer rows
  * than columns (then A is the small side).
  * Only the hidden 2-D weight matrices use Muon. Embeddings, layernorm gains and biases stay on AdamW. */
-static void mm(real *Cm, const real *A, const real *B, int m, int k, int n) /* Cm(m x n) = A(m x k) * B(k x n) */
+static void mm(real *product, const real *left, const real *right, int rows, int inner, int cols)      /* Cm(m x n) = A(m x k) * B(k x n) */
 {
-#pragma omp parallel for
-    for (int i = 0; i < m; i++)
+    #pragma omp parallel for
+    for (int row = 0; row < rows; row++)
     {
-        real *ci = Cm + (size_t)i * n;
-        for (int j = 0; j < n; j++)
-            ci[j] = 0;
-        for (int p = 0; p < k; p++)
+        real *out_row = product + (size_t)row * cols;
+        for (int col = 0; col < cols; col++) out_row[col] = 0;
+        for (int t = 0; t < inner; t++)
         {
-            real a = A[(size_t)i * k + p];
-            const real *bp = B + (size_t)p * n;
-            for (int j = 0; j < n; j++)
-                ci[j] += a * bp[j];
+            real left_val = left[(size_t)row * inner + t]; const real *right_row = right + (size_t)t * cols;
+            for (int col = 0; col < cols; col++) out_row[col] += left_val * right_row[col];
         }
     }
 }
-static void mmt(real *A, const real *X, int m, int n) /* A(m x m) = X(m x n) * X^T */
+static void mmt(real *product, const real *matrix, int rows, int cols)                           /* A(m x m) = X(m x n) * X^T */
 {
-#pragma omp parallel for
-    for (int i = 0; i < m; i++)
-        for (int j = 0; j < m; j++)
-        {
-            real s = 0;
-            const real *xi = X + (size_t)i * n, *xj = X + (size_t)j * n;
-            for (int p = 0; p < n; p++)
-                s += xi[p] * xj[p];
-            A[(size_t)i * m + j] = s;
-        }
+    #pragma omp parallel for
+    for (int row = 0; row < rows; row++) for (int col = 0; col < rows; col++)
+    {
+        real sum = 0; const real *row_i = matrix + (size_t)row * cols, *row_j = matrix + (size_t)col * cols;
+        for (int t = 0; t < cols; t++) sum += row_i[t] * row_j[t];
+        product[(size_t)row * rows + col] = sum;
+    }
 }
 /* In place: X (rows x cols, row-major) -> approximately U V^T. */
-void muon_orthogonalize(real *X, int rows, int cols)
+void muon_orthogonalize(real *grad, int rows, int cols)
 {
-    int tr = rows > cols, m = tr ? cols : rows, n = tr ? rows : cols;
-    real *Y = malloc((size_t)m * n * sizeof(real)), *A = malloc((size_t)m * m * sizeof(real));
-    real *B = malloc((size_t)m * m * sizeof(real)), *Tm = malloc((size_t)m * n * sizeof(real));
-    double sq = 0;
-    for (int i = 0; i < m; i++)
-        for (int j = 0; j < n; j++)
-        {
-            real v = tr ? X[(size_t)j * cols + i] : X[(size_t)i * cols + j]; /* Y = X, or X transposed */
-            Y[(size_t)i * n + j] = v;
-            sq += (double)v * v;
-        }
-    real inv = (real)(1.0 / (sqrt(sq) + 1e-7));
-    for (size_t i = 0; i < (size_t)m * n; i++)
-        Y[i] *= inv;
-    const real a = (real)3.4445, b = (real)-4.7750, c = (real)2.0315;
-    for (int it = 0; it < 5; it++)
+    int transposed = rows > cols, short_side = transposed ? cols : rows, long_side = transposed ? rows : cols;
+    real *scaled = malloc((size_t)short_side * long_side * sizeof(real)), *gram = malloc((size_t)short_side * short_side * sizeof(real));
+    real *poly = malloc((size_t)short_side * short_side * sizeof(real)), *next = malloc((size_t)short_side * long_side * sizeof(real));
+    double sum_squares = 0;
+    for (int row = 0; row < short_side; row++) for (int col = 0; col < long_side; col++)
     {
-        mmt(A, Y, m, n);      /* A = Y Y^T */
-        mm(B, A, A, m, m, m); /* A^2 */
-        for (size_t i = 0; i < (size_t)m * m; i++)
-            B[i] = b * A[i] + c * B[i]; /* b A + c A^2 */
-        mm(Tm, B, Y, m, m, n);          /* (b A + c A^2) Y */
-        for (size_t i = 0; i < (size_t)m * n; i++)
-            Y[i] = a * Y[i] + Tm[i];
+        real value = transposed ? grad[(size_t)col * cols + row] : grad[(size_t)row * cols + col];            /* Y = X, or X transposed */
+        scaled[(size_t)row * long_side + col] = value; sum_squares += (double)value * value;
     }
-    for (int i = 0; i < m; i++)
-        for (int j = 0; j < n; j++)
-        {
-            real v = Y[(size_t)i * n + j];
-            if (tr)
-                X[(size_t)j * cols + i] = v;
-            else
-                X[(size_t)i * cols + j] = v;
-        }
-    free(Y);
-    free(A);
-    free(B);
-    free(Tm);
+    real inv_norm = (real)(1.0 / (sqrt(sum_squares) + 1e-7));
+    for (size_t row = 0; row < (size_t)short_side * long_side; row++) scaled[row] *= inv_norm;
+    const real coef_a = (real)3.4445, coef_b = (real)-4.7750, coef_c = (real)2.0315;
+    for (int iteration = 0; iteration < 5; iteration++)
+    {
+        mmt(gram, scaled, short_side, long_side);                                                            /* A = Y Y^T */
+        mm(poly, gram, gram, short_side, short_side, short_side);                                                       /* A^2 */
+        for (size_t row = 0; row < (size_t)short_side * short_side; row++) poly[row] = coef_b * gram[row] + coef_c * poly[row];      /* b A + c A^2 */
+        mm(next, poly, scaled, short_side, short_side, long_side);                                                      /* (b A + c A^2) Y */
+        for (size_t row = 0; row < (size_t)short_side * long_side; row++) scaled[row] = coef_a * scaled[row] + next[row];
+    }
+    for (int row = 0; row < short_side; row++) for (int col = 0; col < long_side; col++)
+    {
+        real value = scaled[(size_t)row * long_side + col];
+        if (transposed) grad[(size_t)col * cols + row] = value; else grad[(size_t)row * cols + col] = value;
+    }
+    free(scaled); free(gram); free(poly); free(next);
 }
 /* One Muon update of the matrix in range r. M->m holds the momentum buffer (M->v is not used).
  *   buf = mu buf + g;   u = g + mu buf  (Nesterov);   u <- orthogonalize(u);
@@ -154,22 +131,19 @@ void muon_orthogonalize(real *X, int rows, int cols)
  * An orthogonalized matrix has entries of size about 1/sqrt(max(rows, cols)); the factor 0.2 sqrt(max(..))
  * rescales them to the size of a typical AdamW update (about 0.2 per weight), so the SAME learning rate
  * works for Muon and AdamW and the layers on AdamW and on Muon train at a comparable speed. */
-static void muon_matrix(Model *M, const Range *r, real lrk, real wd, real coef)
+static void muon_matrix(Model *model, const Range *range, real lr, real weight_decay, real clip_scale)
 {
-    const real mu = (real)0.95;
-    size_t n = r->len;
-    real *u = malloc(n * sizeof(real));
-    for (size_t i = 0; i < n; i++)
+    const real momentum = (real)0.95; size_t count = range->length;
+    real *update = malloc(count * sizeof(real));
+    for (size_t i = 0; i < count; i++)
     {
-        real g = M->grads[r->off + i] * coef;
-        M->m[r->off + i] = mu * M->m[r->off + i] + g;
-        u[i] = g + mu * M->m[r->off + i];
+        real grad = model->grads[range->offset + i] * clip_scale;
+        model->adam_mean[range->offset + i] = momentum * model->adam_mean[range->offset + i] + grad; update[i] = grad + momentum * model->adam_mean[range->offset + i];
     }
-    muon_orthogonalize(u, r->rows, r->cols);
-    real scale = (real)0.2 * sqrt((real)(r->rows > r->cols ? r->rows : r->cols));
-    for (size_t i = 0; i < n; i++)
-        M->params[r->off + i] -= lrk * (scale * u[i] + wd * M->params[r->off + i]);
-    free(u);
+    muon_orthogonalize(update, range->rows, range->cols);
+    real scale = (real)0.2 * sqrt((real)(range->rows > range->cols ? range->rows : range->cols));
+    for (size_t i = 0; i < count; i++) model->params[range->offset + i] -= lr * (scale * update[i] + weight_decay * model->params[range->offset + i]);
+    free(update);
 }
 
 /* One AdamW update over the given ranges.
@@ -189,41 +163,28 @@ static void muon_matrix(Model *M, const Range *r, real lrk, real wd, real coef)
  * Each range carries its own lr multiplier (Range.lrmul): that is how layer-wise learning rates work.
  * Ranges with rows > 0 are weight matrices of a Muon model and take the Muon update above instead. */
 /* Measurements for the training log: the gradient norm of the latest step, and how often clipping was active since the last print. */
-double opt_gnorm, opt_gmax;
-long opt_clipped, opt_steps;
-void adamw_step(Model *M, const Range *r, int nr, real lr, int t, real wd, real clip)
+double opt_gnorm, opt_gmax; long opt_clipped, opt_steps;
+void adamw_step(Model *model, const Range *ranges, int num_ranges, real lr, int step, real weight_decay, real max_norm)
 {
-    double sq = 0; /* sum of g^2 over trainable params, in double for accuracy */
-    for (int k = 0; k < nr; k++)
-        for (size_t i = 0; i < r[k].len; i++)
-        {
-            double g = M->grads[r[k].off + i];
-            sq += g * g;
-        }
-    real norm = sqrt((real)sq), coef = (clip > 0 && norm > clip) ? clip / norm : 1;
-    opt_gnorm = (double)norm;
-    if (opt_gnorm > opt_gmax)
-        opt_gmax = opt_gnorm;
-    opt_steps++;
-    opt_clipped += coef < 1;
-    /* b1: momentum horizon ~10 steps; b2: second-moment horizon ~20 steps (short, suits small runs) */
-    const real b1 = 0.9, b2 = 0.95, eps = 1e-8;
-    real c1 = 1 - pow(b1, t), c2 = 1 - pow(b2, t);
-    for (int k = 0; k < nr; k++)
+    double sum_squares = 0;                       /* sum of g^2 over trainable params, in double for accuracy */
+    for (int range_num = 0; range_num < num_ranges; range_num++) for (size_t i = 0; i < ranges[range_num].length; i++)
     {
-        real lrk = lr * r[k].lrmul; /* this slice's own learning rate (layer-wise lr) */
-        if (r[k].rows)
+        double grad = model->grads[ranges[range_num].offset + i]; sum_squares += grad * grad;
+    }
+    real norm = sqrt((real)sum_squares), coef = (max_norm > 0 && norm > max_norm) ? max_norm / norm : 1;
+    opt_gnorm = (double)norm; if (opt_gnorm > opt_gmax) opt_gmax = opt_gnorm; opt_steps++; opt_clipped += coef < 1;
+    /* b1: momentum horizon ~10 steps; b2: second-moment horizon ~20 steps (short, suits small runs) */
+    const real beta1 = 0.9, beta2 = 0.95, epsilon = 1e-8;
+    real correction1 = 1 - pow(beta1, step), correction2 = 1 - pow(beta2, step);
+    for (int range_num = 0; range_num < num_ranges; range_num++)
+    {
+        real range_lr = lr * ranges[range_num].lr_multiplier;                          /* this slice's own learning rate (layer-wise lr) */
+        if (ranges[range_num].rows) { muon_matrix(model, &ranges[range_num], range_lr, weight_decay, coef); continue; }   /* a weight matrix under Muon */
+        for (size_t i = 0; i < ranges[range_num].length; i++)
         {
-            muon_matrix(M, &r[k], lrk, wd, coef);
-            continue;
-        } /* a weight matrix under Muon */
-        for (size_t i = 0; i < r[k].len; i++)
-        {
-            size_t j = r[k].off + i;
-            real g = M->grads[j] * coef;
-            M->m[j] = b1 * M->m[j] + (1 - b1) * g;
-            M->v[j] = b2 * M->v[j] + (1 - b2) * g * g;
-            M->params[j] -= lrk * ((M->m[j] / c1) / (sqrt(M->v[j] / c2) + eps) + wd * M->params[j]);
+            size_t param = ranges[range_num].offset + i; real grad = model->grads[param] * coef;
+            model->adam_mean[param] = beta1 * model->adam_mean[param] + (1 - beta1) * grad; model->adam_variance[param] = beta2 * model->adam_variance[param] + (1 - beta2) * grad * grad;
+            model->params[param] -= range_lr * ((model->adam_mean[param] / correction1) / (sqrt(model->adam_variance[param] / correction2) + epsilon) + weight_decay * model->params[param]);
         }
     }
 }

@@ -28,76 +28,50 @@
  */
 #include "sgpt.h"
 
-struct Teacher
-{
-    Model m;
-    Acts a;
-    int B, T, depth;
-};
+struct Teacher { Model model; Acts acts; int batch_size, seq_len, num_layers; };
 
 /* Snapshot M (through the ordinary save format, so weights, tokenizer and settings are all copied) and allocate the activations
- * for batches of B windows of T tokens through `depth` layers. All layers are "frozen" (first_train = depth): the teacher never
+ * for batches of B windows of T tokens through `depth` layers. All layers are "frozen" (first_trained_layer = depth): the teacher never
  * runs backward, so every layer shares one scratch buffer. Returns NULL if the snapshot cannot be made. */
-Teacher *teacher_new(Model *M, int B, int T, int depth)
+Teacher *teacher_new(Model *model, int batch_size, int seq_len, int num_layers)
 {
-    if (!M->tok.slen)
-        tok_finalize(&M->tok); /* byte-level models: the saved format needs the token table */
-    size_t len = 0;
-    unsigned char *buf = model_to_buf(M, &len);
-    char err[160] = "";
+    if (!model->tokenizer.token_length) tok_finalize(&model->tokenizer);                     /* byte-level models: the saved format needs the token table */
+    size_t length = 0; unsigned char *buffer = model_to_buf(model, &length); char error[160] = "";
     Teacher *t = calloc(1, sizeof *t);
-    if (!buf || model_from_buf(&t->m, buf, len, err, sizeof err))
-    {
-        fprintf(stderr, "distill: cannot snapshot the model: %s\n", err);
-        free(buf);
-        free(t);
-        return NULL;
-    }
-    free(buf);
-    t->B = B;
-    t->T = T;
-    t->depth = depth;
-    acts_alloc(&t->a, &t->m.c, B, T, depth, depth, 0);
+    if (!buffer || model_from_buf(&t->model, buffer, length, error, sizeof error)) { fprintf(stderr, "distill: cannot snapshot the model: %s\n", error); free(buffer); free(t); return NULL; }
+    free(buffer);
+    t->batch_size = batch_size; t->seq_len = seq_len; t->num_layers = num_layers;
+    acts_alloc(&t->acts, &t->model.config, batch_size, seq_len, num_layers, num_layers, 0);
     return t;
 }
 
 /* Run the teacher on the batch (x, y) and hand its probabilities to the student's Acts for backward(). */
-void teacher_apply(Teacher *t, Acts *student, const int *x, const int *y, double lam, int row0)
+void teacher_apply(Teacher *teacher, Acts *student, const int *inputs, const int *targets, double weight, int first_row)
 {
-    forward(&t->m, &t->a, x, y); /* y selects the rows that count; masked rows are never read by backward */
-    student->tq = t->a.probs;
-    student->lam = (real)lam;
-    student->lam_row0 = row0;
+    forward(&teacher->model, &teacher->acts, inputs, targets);                 /* y selects the rows that count; masked rows are never read by backward */
+    student->teacher_probs = teacher->acts.probs; student->distill_weight = (real)weight; student->distill_first_row = first_row;
 }
 
 /* Mean KL(teacher || student) over the counted rows >= row0, for the training log. Call after the student's forward and BEFORE
  * backward() (which overwrites student->probs). 0 means "the student still predicts exactly what the teacher does". */
-double teacher_kl(const Acts *student, const int *y, int V, int row0)
+double teacher_kl(const Acts *student, const int *targets, int vocab_size, int first_row)
 {
-    if (!student->tq)
-        return 0;
-    double kl = 0;
-    int n = 0, T = student->T;
-    for (int r = row0 * T; r < student->B * T; r++)
+    if (!student->teacher_probs) return 0;
+    double total_kl = 0; int count = 0, seq_len = student->seq_len;
+    for (int row = first_row * seq_len; row < student->batch_size * seq_len; row++)
     {
-        if (y[r] < 0)
-            continue;
-        const real *q = student->tq + (size_t)r * V, *p = student->probs + (size_t)r * V;
-        for (int i = 0; i < V; i++)
-            if (q[i] > 1e-12)
-                kl += (double)q[i] * (log((double)q[i]) - log((double)p[i] + 1e-30));
-        n++;
+        if (targets[row] < 0) continue;
+        const real *teacher_row = student->teacher_probs + (size_t)row * vocab_size, *student_row = student->probs + (size_t)row * vocab_size;
+        for (int i = 0; i < vocab_size; i++) if (teacher_row[i] > 1e-12) total_kl += (double)teacher_row[i] * (log((double)teacher_row[i]) - log((double)student_row[i] + 1e-30));
+        count++;
     }
-    return n ? kl / n : 0;
+    return count ? total_kl / count : 0;
 }
 
 void teacher_free(Teacher *t)
 {
-    if (!t)
-        return;
-    acts_free(&t->a);
-    model_free(&t->m);
-    free(t);
+    if (!t) return;
+    acts_free(&t->acts); model_free(&t->model); free(t);
 }
 
 /* ------------------------------------------------------------------ self test */
@@ -105,68 +79,31 @@ void teacher_free(Teacher *t)
  * and that the KL is 0 when student == teacher. Returns 0 when everything passes. */
 int distill_selftest(void)
 {
-    Config c = {256, 8, 16, 2, 2, 0, 0, 0}; /* 256 = plain bytes: the smallest vocabulary the saved format accepts */
-    Model M;
-    model_init(&M, &c, 0.1);
-    fill_normal(M.params, M.n, 0.1);
-    int B = 2, T = 8, x[16], y[16];
-    double lam = 0.7;
-    for (int i = 0; i < 16; i++)
+    Config config = { 256, 8, 16, 2, 2, 0, 0, 0 };   /* 256 = plain bytes: the smallest vocabulary the saved format accepts */ Model model; model_init(&model, &config, 0.1); fill_normal(model.params, model.param_count, 0.1);
+    int batch_size = 2, seq_len = 8, inputs[16], targets[16]; double weight = 0.7;
+    for (int i = 0; i < 16; i++) { inputs[i] = rnd32() % 32; targets[i] = (i % 5 == 0) ? -1 : (int)(rnd32() % 32); }
+    Teacher *th = teacher_new(&model, batch_size, seq_len, 2);
+    for (size_t i = 0; i < model.param_count; i++) model.params[i] += 0.05 * ((double)(rnd32() % 2001) / 1000.0 - 1.0);       /* the student drifts away from the teacher */
+    Acts acts; acts_alloc(&acts, &config, batch_size, seq_len, 2, 0, 1); int vocab_size = config.vocab_size;
+    teacher_apply(th, &acts, inputs, targets, weight, 0);
+    /* objective as a function of the student weights: CE + lam * KL, recomputed from scratch */
+    #define OBJ(out) do { real cross_entropy = forward(&model, &acts, inputs, targets); (out) = (double)cross_entropy + weight * teacher_kl(&acts, targets, vocab_size, 0); } while (0)
+    double base; OBJ(base);
+    memset(model.grads, 0, model.param_count * sizeof(real)); real plain_loss = forward(&model, &acts, inputs, targets); (void)plain_loss; backward(&model, &acts, inputs, targets, 1, 1);
+    double epsilon = (sizeof(real) == 8) ? 1e-6 : 1e-2, worst = 0; int failures = 0;
+    for (int check = 0; check < 40; check++)
     {
-        x[i] = rnd32() % 32;
-        y[i] = (i % 5 == 0) ? -1 : (int)(rnd32() % 32);
+        size_t param = rnd32() % model.param_count; real keep = model.params[param], analytic = model.grads[param]; double loss_plus, loss_minus;
+        model.params[param] = keep + epsilon; OBJ(loss_plus); model.params[param] = keep - epsilon; OBJ(loss_minus); model.params[param] = keep;
+        double numeric = (loss_plus - loss_minus) / (2 * epsilon), rel_error = fabs(numeric - analytic) / (fabs(numeric) + fabs(analytic) + 1e-9);
+        if (fabs(numeric) + fabs(analytic) < 1e-4) continue;                          /* a gradient this tiny is dominated by rounding noise */
+        if (rel_error > worst) worst = rel_error;
+        if (rel_error > ((sizeof(real) == 8) ? 1e-5 : 5e-2)) failures++;
     }
-    Teacher *th = teacher_new(&M, B, T, 2);
-    for (size_t i = 0; i < M.n; i++)
-        M.params[i] += 0.05 * ((double)(rnd32() % 2001) / 1000.0 - 1.0); /* the student drifts away from the teacher */
-    Acts a;
-    acts_alloc(&a, &c, B, T, 2, 0, 1);
-    int V = c.V;
-    teacher_apply(th, &a, x, y, lam, 0);
-/* objective as a function of the student weights: CE + lam * KL, recomputed from scratch */
-#define OBJ(out)                                            \
-    do                                                      \
-    {                                                       \
-        real ce = forward(&M, &a, x, y);                    \
-        (out) = (double)ce + lam * teacher_kl(&a, y, V, 0); \
-    } while (0)
-    double base;
-    OBJ(base);
-    memset(M.grads, 0, M.n * sizeof(real));
-    real cel = forward(&M, &a, x, y);
-    (void)cel;
-    backward(&M, &a, x, y, 1, 1);
-    double eps = (sizeof(real) == 8) ? 1e-6 : 1e-2, worst = 0;
-    int bad = 0;
-    for (int k = 0; k < 40; k++)
-    {
-        size_t j = rnd32() % M.n;
-        real keep = M.params[j], ana = M.grads[j];
-        double lp, lm;
-        M.params[j] = keep + eps;
-        OBJ(lp);
-        M.params[j] = keep - eps;
-        OBJ(lm);
-        M.params[j] = keep;
-        double num = (lp - lm) / (2 * eps), rel = fabs(num - ana) / (fabs(num) + fabs(ana) + 1e-9);
-        if (fabs(num) + fabs(ana) < 1e-4)
-            continue; /* a gradient this tiny is dominated by rounding noise */
-        if (rel > worst)
-            worst = rel;
-        if (rel > ((sizeof(real) == 8) ? 1e-5 : 5e-2))
-            bad++;
-    }
-    printf("[distill] gradient check of CE + lambda*KL: worst relative error %.2e, %d bad\n", worst, bad);
-    teacher_free(th);
-    th = teacher_new(&M, B, T, 2);
-    a.tq = NULL;
-    teacher_apply(th, &a, x, y, lam, 0);
-    forward(&M, &a, x, y);
-    double kl0 = teacher_kl(&a, y, V, 0);
-    printf("[distill] KL(teacher || student) when they are the same model: %.2e (should be ~0)\n", kl0);
-    (void)base;
-    teacher_free(th);
-    acts_free(&a);
-    model_free(&M);
-    return bad != 0 || kl0 > 1e-9;
+    printf("[distill] gradient check of CE + lambda*KL: worst relative error %.2e, %d bad\n", worst, failures);
+    teacher_free(th); th = teacher_new(&model, batch_size, seq_len, 2); acts.teacher_probs = NULL; teacher_apply(th, &acts, inputs, targets, weight, 0); forward(&model, &acts, inputs, targets);
+    double kl_at_start = teacher_kl(&acts, targets, vocab_size, 0);
+    printf("[distill] KL(teacher || student) when they are the same model: %.2e (should be ~0)\n", kl_at_start);
+    (void)base; teacher_free(th); acts_free(&acts); model_free(&model);
+    return failures != 0 || kl_at_start > 1e-9;
 }

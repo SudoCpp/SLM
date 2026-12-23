@@ -1,5 +1,4 @@
 /*
-/*
  * rng.c - Random numbers (xorshift) and the FNV-1a hash.
  * (part of the stacked GPT program; shared declarations are in sgpt.h)
  *
@@ -34,12 +33,12 @@ double rnd_normal(void)
 
 /* FNV-1a 64-bit hash of n bytes: h = (h xor byte) * prime, starting from a fixed offset basis.
  * Simple and good enough for hash tables of text chunks (see tokenizer.c). */
-uint64_t fnv1a(const unsigned char *p, size_t n)
+uint64_t fnv1a(const unsigned char *bytes, size_t length)
 {
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < n; i++)
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t i = 0; i < length; i++)
     {
-        h ^= p[i]; h *= 1099511628211ULL;
+        hash ^= bytes[i]; hash *= 1099511628211ULL;
     }
-    return h;
+    return hash;
 }

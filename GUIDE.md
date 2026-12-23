@@ -314,16 +314,16 @@ so the model can practice "guess the next piece". `data.c` describes the whole c
  file / folder / database / synthetic      (try_load_file, make_synthetic)
         |
         v
-   raw   : the text as bytes (unsigned char *raw, size nraw)
+   raw   : the text as bytes (unsigned char *raw, size text_length)
         |   tokenizer.c: tok_encode
         v
-   data  : the text as token ids (int *data, size ndata)      + dmask (answer-only flags, optional)
+   data  : the text as token ids (int *data, size token_count)      + answer_mask (answer-only flags, optional)
         |   get_batch: pick random windows
         v
    x, y  : B windows of T tokens (inputs) and the same shifted by one (targets)
 ```
 
-These are plain global variables (`raw`, `data`, `dmask`, `nval` are declared `extern` in `sgpt.h`), so any file can see
+These are plain global variables (`raw`, `data`, `answer_mask`, `val_token_count` are declared `extern` in `sgpt.h`), so any file can see
 the current training text. `raw_set()` replaces the text and frees the stale token stream, because tokens made from the
 old text would no longer match.
 
@@ -428,7 +428,7 @@ Only `ma`/`mb` (the merge list) are saved in a model file. `tok_finalize` rebuil
 makes it impossible for the saved strings and the saved merges to disagree.
 
 `ensure_tokenizer` in `data.c` ties training to usage: if the model's vocab is above 256 and it has no merges yet, the
-first text it sees is used to learn them (`tok_train(&M->tok, raw, nraw, M->c.V - 256, 1)`).
+first text it sees is used to learn them (`tok_train(&M->tok, raw, text_length, M->c.V - 256, 1)`).
 
 ### 1.4 Why vocab 1024 for this model?
 
@@ -459,10 +459,10 @@ y (out):        farm  has  cows  and  pigs        <- y[t] is "what follows x[t]"
 
 Because attention is *causal* (position `t` may only look at positions `<= t`, enforced in the kernels), a single window
 of `T` tokens provides `T` separate prediction exercises at once. `get_batch(x, y, B, T)` picks `B` random start offsets
-`o = rnd32() % (ndata - nval - T - 1)` and fills `x[b*T+t] = data[o+t]`, `y[b*T+t] = data[o+t+1]`. Sampling with
+`o = rnd32() % (token_count - val_token_count - T - 1)` and fills `x[b*T+t] = data[o+t]`, `y[b*T+t] = data[o+t+1]`. Sampling with
 replacement and overlapping windows is fine: cheap and unbiased.
 
-Note `ndata - nval`: the last `nval` tokens are the **validation set**. `data_split` sets `nval` to `val_frac` (default
+Note `token_count - val_token_count`: the last `val_token_count` tokens are the **validation set**. `data_split` sets `val_token_count` to `val_frac` (default
 1%) of the tokens; training windows never reach into that tail. `get_val_batch` reads the same evenly spaced windows
 every time, so validation losses from different moments are comparable. Validation = "text the model has never trained
 on", the only honest measure of whether it generalizes rather than memorizes.
@@ -495,7 +495,7 @@ How it is implemented (`build_answer_mask`, then `get_batch`):
    Then it also includes either the following blank line (the conversation ended) or the next `User:` label (5 bytes).
    Those extra bytes matter: they teach the model *when its reply is over* (it must predict the newline and the `User:`
    that follows).
-2. These flags are first set **per byte**, then copied **per token**: `dmask[k]` is the flag of the byte at running position
+2. These flags are first set **per byte**, then copied **per token**: `answer_mask[k]` is the flag of the byte at running position
    `pos`, and `pos += tk->slen[data[k]]` moves by the byte length of each token. This works because tokens are
    consecutive pieces of the text. (BPE chunks never cross line breaks inside a merge in a way that would split this
    assumption; flags are by the token's first byte.)
@@ -503,7 +503,7 @@ How it is implemented (`build_answer_mask`, then `get_batch`):
 
 ```c
 y[b * T + t] = data[o + t + 1];
-if (topt.mask_answers && dmask && !dmask[o + t + 1]) y[b * T + t] = -1;   /* not part of a reply: no loss here */
+if (train_options.mask_answers && answer_mask && !answer_mask[o + t + 1]) y[b * T + t] = -1;   /* not part of a reply: no loss here */
 ```
 
 `forward()` and `backward()` skip targets of -1. The model still *reads* the parent's words as input (it must, to answer
@@ -547,8 +547,8 @@ typedef struct { int V, T, C, NH, L, win, stride, sink; } Config;
 - `win`, `stride`, `sink` describe sparse attention (which earlier positions a token may look at); the attention chapter
   covers them.
 
-**`Ptrs`** is a set of *named pointers* into the flat array: `wte`, `lnfw`, `lnfb`, and for each layer `l[i]` the 12 tensors
-`ln1w ln1b qkvw qkvb apw apb ln2w ln2b fcw fcb fpw fpb`. A `Ptrs` allocates nothing; each pointer is just
+**`Ptrs`** is a set of *named pointers* into the flat array: `token_embedding`, `final_norm_gain`, `final_norm_bias`, and for each layer `l[i]` the 12 tensors
+`attn_norm_gain attn_norm_bias qkv_weight qkv_bias attn_proj_weight attn_proj_bias mlp_norm_gain mlp_norm_bias mlp_up_weight mlp_up_bias mlp_down_weight mlp_down_bias`. A `Ptrs` allocates nothing; each pointer is just
 `base + offset`.
 
 **`Model`** holds `Config c`, the count `n`, and four arrays each of length `n`:
@@ -559,10 +559,10 @@ grads    gradient of the loss with respect to each weight (backward() ADDS into 
 m, v     AdamW's two running averages per weight (optimizer memory)
 ```
 
-plus `P` and `G` (two `Ptrs` views of `params` and `grads`), the tokenizer, the RoPE tables (`rcos`, `rsin`), the activation
+plus `P` and `G` (two `Ptrs` views of `params` and `grads`), the tokenizer, the RoPE tables (`rope_cos`, `rope_sin`), the activation
 id table (`act`), the `mixed` and `optim` flags, and an optional `lora` adapter (a later chapter).
 
-Training options (`TrainOpts topt`, one global defined in `train.c`) hold layer-wise learning-rate decay, checkpoint
+Training options (`TrainOpts train_options`, one global defined in `train.c`) hold layer-wise learning-rate decay, checkpoint
 interval, `val_frac`, `val_batches`, `mask_answers` (the flag from 1.6), timed-run seconds, `reverse_roles`, and
 `start_frac`. They are the knobs shared by the command line and the TUI.
 
@@ -570,9 +570,9 @@ interval, `val_frac`, `val_batches`, `mask_answers` (the flag from 1.6), timed-r
 
 ```c
 #define TAKE(ptr, len) do { if (base) (ptr) = base + n; n += (len); } while (0)
-TAKE(p->wte, (size_t)c->V * C);
-for (int l = 0; l < c->L; l++) { TAKE(ln1w, C); TAKE(ln1b, C); TAKE(qkvw, 3*C*C); ... }
-TAKE(p->lnfw, C); TAKE(p->lnfb, C);
+TAKE(p->token_embedding, (size_t)c->V * C);
+for (int l = 0; l < c->L; l++) { TAKE(attn_norm_gain, C); TAKE(attn_norm_bias, C); TAKE(qkv_weight, 3*C*C); ... }
+TAKE(p->final_norm_gain, C); TAKE(p->final_norm_bias, C);
 ```
 
 Called with `base == NULL` it only counts; with a base pointer it also assigns every pointer. `model_init` calls it once to
@@ -581,8 +581,8 @@ count, allocates, then calls it again for `P` (over `params`) and `G` (over `gra
 Memory order:
 
 ```
-| wte (V*C) | layer 0 | layer 1 | ... | layer L-1 | lnfw (C) lnfb (C) |
-              ^ ln1w ln1b qkvw qkvb apw apb ln2w ln2b fcw fcb fpw fpb  (contiguous)
+| token_embedding (V*C) | layer 0 | layer 1 | ... | layer L-1 | final_norm_gain (C) final_norm_bias (C) |
+              ^ attn_norm_gain attn_norm_bias qkv_weight qkv_bias attn_proj_weight attn_proj_bias mlp_norm_gain mlp_norm_bias mlp_up_weight mlp_up_bias mlp_down_weight mlp_down_bias  (contiguous)
 ```
 
 Why ONE flat array? (the file header gives the reasons; I checked they hold in the code)
@@ -601,19 +601,19 @@ here is just what the parameters are.)
 
 | Tensor | Shape | Role |
 |---|---|---|
-| `wte` | `[V][C]` | Token embedding: row `i` is the vector for token id `i`. Also reused as the output head (below) |
-| `ln1w, ln1b` | `[C]`, `[C]` | LayerNorm before attention: rescales each position's vector to mean 0 / variance 1, then multiplies by gain `w`, adds shift `b` |
-| `qkvw, qkvb` | `[3C][C]`, `[3C]` | One matrix producing the **query, key and value** vectors of each head, stacked (3C outputs) |
-| `apw, apb` | `[C][C]`, `[C]` | Attention output projection: mixes the heads' results back into the stream |
-| `ln2w, ln2b` | `[C]`, `[C]` | LayerNorm before the MLP |
-| `fcw, fcb` | `[4C][C]`, `[4C]` | MLP "fully connected" up-projection to 4C hidden units |
-| `fpw, fpb` | `[C][4C]`, `[C]` | MLP down-projection back to C |
-| `lnfw, lnfb` | `[C]`, `[C]` | Final LayerNorm before producing scores |
+| `token_embedding` | `[V][C]` | Token embedding: row `i` is the vector for token id `i`. Also reused as the output head (below) |
+| `attn_norm_gain, attn_norm_bias` | `[C]`, `[C]` | LayerNorm before attention: rescales each position's vector to mean 0 / variance 1, then multiplies by gain `w`, adds shift `b` |
+| `qkv_weight, qkv_bias` | `[3C][C]`, `[3C]` | One matrix producing the **query, key and value** vectors of each head, stacked (3C outputs) |
+| `attn_proj_weight, attn_proj_bias` | `[C][C]`, `[C]` | Attention output projection: mixes the heads' results back into the stream |
+| `mlp_norm_gain, mlp_norm_bias` | `[C]`, `[C]` | LayerNorm before the MLP |
+| `mlp_up_weight, mlp_up_bias` | `[4C][C]`, `[4C]` | MLP "fully connected" up-projection to 4C hidden units |
+| `mlp_down_weight, mlp_down_bias` | `[C][4C]`, `[C]` | MLP down-projection back to C |
+| `final_norm_gain, final_norm_bias` | `[C]`, `[C]` | Final LayerNorm before producing scores |
 
 There is **no position table**. Position is injected by RoPE inside attention (section 3.2), so no parameters are needed.
 
 **Weight tying.** At the end, the model must turn a `C`-vector into `V` scores (one per possible next token). The program
-reuses `wte`: score of token `i` = dot product of the final vector with row `i` of `wte`. Reason: "token `i`" has one
+reuses `token_embedding`: score of token `i` = dot product of the final vector with row `i` of `token_embedding`. Reason: "token `i`" has one
 meaning both when read and when predicted, so one table serves both jobs, and it saves `V*C` parameters (131,072 here;
 without tying the model would be ~10% bigger).
 
@@ -627,7 +627,7 @@ y[o] = bias[o] + sum over i of  W[o*Ci + i] * x[i]
 ```
 
 Computing `y[o]` therefore walks a contiguous stretch of memory: fast (cache friendly). It is the same as PyTorch's
-`nn.Linear`. So `qkvw` has 3C rows of C inputs: `3*C*C` numbers.
+`nn.Linear`. So `qkv_weight` has 3C rows of C inputs: `3*C*C` numbers.
 
 ### 2.5 Parameter count by hand for the child model
 
@@ -636,16 +636,16 @@ Child model: `C = 128`, `NH = 4` (head size 32), `L = 6`, `V = 1024`, `T = 256`.
 Per layer, from the `TAKE` lines:
 
 ```
-ln1w + ln1b     = 128 + 128                  =     256
-qkvw            = 3 * 128 * 128 = 49,152
-qkvb            = 3 * 128                    =     384
-apw             = 128 * 128                  =  16,384
-apb             = 128
-ln2w + ln2b     = 128 + 128                  =     256
-fcw             = 4 * 128 * 128              =  65,536
-fcb             = 4 * 128                    =     512
-fpw             = 128 * 4 * 128              =  65,536
-fpb             = 128
+attn_norm_gain + attn_norm_bias     = 128 + 128                  =     256
+qkv_weight            = 3 * 128 * 128 = 49,152
+qkv_bias            = 3 * 128                    =     384
+attn_proj_weight             = 128 * 128                  =  16,384
+attn_proj_bias             = 128
+mlp_norm_gain + mlp_norm_bias     = 128 + 128                  =     256
+mlp_up_weight             = 4 * 128 * 128              =  65,536
+mlp_up_bias             = 4 * 128                    =     512
+mlp_down_weight             = 128 * 4 * 128              =  65,536
+mlp_down_bias             = 128
                                              ----------
                                               198,272
 ```
@@ -653,9 +653,9 @@ fpb             = 128
 Closed form `layer_size = 12 C^2 + 13 C = 12*16384 + 13*128 = 196,608 + 1,664 = 198,272`. Matches.
 
 ```
-wte         = 1024 * 128             =   131,072
+token_embedding         = 1024 * 128             =   131,072
 6 layers    = 6 * 198,272            = 1,189,632
-lnfw + lnfb = 2 * 128                =       256
+final_norm_gain + final_norm_bias = 2 * 128                =       256
                                      -----------
 TOTAL                                = 1,320,960
 ```
@@ -676,7 +676,7 @@ why vocabulary size is a real design decision.
 calculator. Try `--embd 64 --heads 4 --stages 4 ...` and predict the number first. Note `--embd` must divide by `--heads`
 and `embd/heads` must be even (RoPE rotates pairs).
 
-**Common misunderstandings.** (a) "The model has an `apw` per head": no, `apw` is one `[C][C]` matrix applied after the
+**Common misunderstandings.** (a) "The model has an `attn_proj_weight` per head": no, `attn_proj_weight` is one `[C][C]` matrix applied after the
 heads are joined. (b) "More layers = bigger embedding": no, the embedding depends on `V` and `C` only. (c) "The gradient
 array is something extra to store in the file": it is scratch; only `params` is saved.
 
@@ -692,9 +692,9 @@ array is something extra to store in the file": it is scratch; only `params` is 
 
 | Tensors | Initial value |
 |---|---|
-| `wte`, every `qkvw`, every `fcw` | random normal, mean 0, standard deviation `sd` (0.02 everywhere in this program, GPT-2 style) |
-| every `ln1w`, `ln2w`, `lnfw` (LayerNorm gains) | 1 |
-| **`apw`, `fpw`, and all biases** | **0** |
+| `token_embedding`, every `qkv_weight`, every `mlp_up_weight` | random normal, mean 0, standard deviation `sd` (0.02 everywhere in this program, GPT-2 style) |
+| every `attn_norm_gain`, `mlp_norm_gain`, `final_norm_gain` (LayerNorm gains) | 1 |
+| **`attn_proj_weight`, `mlp_down_weight`, and all biases** | **0** |
 
 Why random at all? If all weights were equal, every hidden unit would compute exactly the same thing and receive exactly
 the same gradient, so they would stay identical forever (the "symmetry problem"). Random values break the tie. Why small?
@@ -703,11 +703,11 @@ Large initial values would give wild outputs and huge gradients; 0.02 keeps the 
 **The key trick.** Each block (layer) computes, with `x` the residual stream:
 
 ```
-x = x + Attention( LN1(x) )          <- ends with the apw matrix
-x = x + MLP( LN2(x) )                <- ends with the fpw matrix
+x = x + Attention( LN1(x) )          <- ends with the attn_proj_weight matrix
+x = x + MLP( LN2(x) )                <- ends with the mlp_down_weight matrix
 ```
 
-If `apw`/`apb` and `fpw`/`fpb` are all zero, the two added terms are exactly zero and the block computes
+If `attn_proj_weight`/`attn_proj_bias` and `mlp_down_weight`/`mlp_down_bias` are all zero, the two added terms are exactly zero and the block computes
 `x -> x`: the **identity function**. A fresh model is therefore `embedding -> (nothing happens in L layers) -> final norm
 -> output`, a (useless) very shallow model, and it is a valid starting point.
 
@@ -717,11 +717,11 @@ bigger model, copies the trained weights in, and leaves the new layers at their 
 inject noise into the stream and damage what was learned. After growing, training continues with the extra capacity
 available to be used.
 
-"But if the outputs are zero, can the new layer ever learn?" Yes, and this is a subtle point. Let `out = apw * h` where
-`h` is the attention result. The gradient with respect to `apw` is `(gradient arriving at out) * h`, and `h` is non-zero
-because `qkvw` is random (this is why `qkvw` and `fcw` are *not* zero). So `apw` moves away from zero at the very first
-step. The gradient for `qkvw` itself is initially exactly zero (it must flow through `apw` = 0), but becomes non-zero
-right after `apw` has moved. The same reasoning holds for the MLP: `fpw` learns first, then `fcw` follows. If *everything*
+"But if the outputs are zero, can the new layer ever learn?" Yes, and this is a subtle point. Let `out = attn_proj_weight * h` where
+`h` is the attention result. The gradient with respect to `attn_proj_weight` is `(gradient arriving at out) * h`, and `h` is non-zero
+because `qkv_weight` is random (this is why `qkv_weight` and `mlp_up_weight` are *not* zero). So `attn_proj_weight` moves away from zero at the very first
+step. The gradient for `qkv_weight` itself is initially exactly zero (it must flow through `attn_proj_weight` = 0), but becomes non-zero
+right after `attn_proj_weight` has moved. The same reasoning holds for the MLP: `mlp_down_weight` learns first, then `mlp_up_weight` follows. If *everything*
 were zero, nothing would ever move; that is why only the output projections are zeroed. (I derived this from the layout
 and the residual structure; the code comment states the first half of it.)
 
@@ -761,7 +761,7 @@ The formula as implemented in `model_init`:
 
 ```c
 double ang = t * pow(ROPE_BASE, -2.0 * i / hs);        /* ROPE_BASE = 10000 */
-M->rcos[t*h2 + i] = cos(ang);   M->rsin[t*h2 + i] = sin(ang);
+M->rope_cos[t*h2 + i] = cos(ang);   M->rope_sin[t*h2 + i] = sin(ang);
 ```
 
 so `theta_i = 10000^(-2i/hs)`. Pair 0 rotates fastest (`theta_0 = 1` radian per position), the last pair slowest
@@ -815,8 +815,8 @@ Six functions exist (`ACT_NAMES`, `act_f`, `act_d`):
 | 5 | sigmoid | `1/(1+e^-x)` | `s (1-s)` |
 
 Each function has a derivative because training needs `act_d`: backpropagation multiplies the incoming gradient by the
-slope of each function at the input it saw. That is why the forward pass saves the pre-activation (`fch`) as well as the
-output (`fchg`).
+slope of each function at the input it saw. That is why the forward pass saves the pre-activation (`mlp_hidden`) as well as the
+output (`mlp_activated`).
 
 **Mixed mode** (`--mixed-act`, `set_act_mode`): hidden unit `j` uses function `j % 6`, so every group of 6 neighbours
 covers all six types, and the table `M->act` (4C bytes) is shared by all layers. Because it is shared, layers can still
@@ -965,7 +965,7 @@ memcpy(N.P.lnfw, M->P.lnfw, 2*C*sizeof(real));
 ```
 
 That is the entire idea: a new, bigger model whose extra layers are at identity init; copy the embedding, each old layer (a
-layer is contiguous in memory, so one `memcpy` per layer), and the final LayerNorm (`lnfw` and `lnfb` are adjacent). The
+layer is contiguous in memory, so one `memcpy` per layer), and the final LayerNorm (`final_norm_gain` and `final_norm_bias` are adjacent). The
 old layers keep their numbers, and the new layers sit on top, just before the final norm. The tokenizer pointers are
 moved (ownership transfers; the old struct is zeroed). Gradients and Adam state restart at zero.
 
@@ -1052,13 +1052,13 @@ starting weights and batch order, and so a slightly different result.
 
 ```
 text file --try_load_file--> raw bytes --tok_train (BPE merges, once)--> tokenizer
-                                  \--tok_encode--> token ids (data) [+ dmask: reply flags]
+                                  \--tok_encode--> token ids (data) [+ answer_mask: reply flags]
                                                      |
                   get_batch: x = window, y = x shifted by 1, y = -1 where not graded
                                                      v
-Model = Config + ONE flat params array  (wte | layer0 .. layerL-1 | lnf)   [grads, m, v: same layout]
+Model = Config + ONE flat params array  (token_embedding | layer0 .. layerL-1 | lnf)   [grads, m, v: same layout]
         + RoPE tables + activation table + tokenizer
- identity init (apw = fpw = 0) -> layers can be added without changing the output
+ identity init (attn_proj_weight = mlp_down_weight = 0) -> layers can be added without changing the output
  file = "SGPT3" + header + merges + params   (no Adam state, no LR position)
 ```
 
@@ -1125,23 +1125,23 @@ The diagram below shows the same thing with the names used in the code.
    v                                         |
  rope_rows (rotate q and k in place)         |
    v                                         |
- attention_forward -> [atty] [N][C]          |
+ attention_forward -> [attn_mix] [N][C]          |
    v                                         |
  matmul_forward (Wap) -> [ap]                |
    v                                         |
- residual_forward:  [res2] = inp + ap  <-----+
+ residual_forward:  [after_attn] = inp + ap  <-----+
    |
    +-----------------------------------------+
    v                                         |
  layernorm_forward -> [ln2]                  |
    v                                         |
- matmul_forward (Wfc) -> [fch]  [N][4C]      |
+ matmul_forward (Wfc) -> [mlp_hidden]  [N][4C]      |
    v                                         |
- act_forward (GELU etc.) -> [fchg]           |
+ act_forward (GELU etc.) -> [mlp_activated]           |
    v                                         |
  matmul_forward (Wfp) -> [fp]  [N][C]        |
    v                                         |
- residual_forward:  [res3] = res2 + fp <-----+
+ residual_forward:  [block_out] = after_attn + fp <-----+
    |
    v   = input of the next layer
 ```
@@ -1150,10 +1150,10 @@ The diagram below shows the same thing with the names used in the code.
 
 > **In plain words.** Each token number is a row number in a table. Looking it up gives the list of numbers that stands for that token.
 
-A token id (e.g. 417) is just a number. The model needs a vector. `wte` ("word token embedding") is a table with `V = 1024` rows of `C = 128` numbers; the embedding of token 417 is simply row 417 copied out:
+A token id (e.g. 417) is just a number. The model needs a vector. `token_embedding` ("word token embedding") is a table with `V = 1024` rows of `C = 128` numbers; the embedding of token 417 is simply row 417 copied out:
 
 ```c
-for (int i = 0; i < C; i++) o[i] = e[i];   /* e = wte + tok * C */
+for (int i = 0; i < C; i++) o[i] = e[i];   /* e = token_embedding + tok * C */
 ```
 
 No arithmetic at all, a table lookup. At the start of training the rows are random; training slowly moves them so that tokens used in similar ways end up with similar vectors. There is **no position embedding** added: position is injected later by RoPE (1.4).
@@ -1245,11 +1245,11 @@ weights: 0.665         0.245         0.090            (sum = 1.000)
 
 The best match gets 66.5% of the attention, not 100%: softmax is a soft, differentiable "pick the biggest". Note the code first subtracts the largest score (`a[ci] = exp(a[ci] - mx)`). Subtracting a constant from all scores does not change the result (the factor cancels in the division) but stops `exp()` overflowing for big scores.
 
-The four heads each do this independently with their own slices of q/k/v, so different heads can learn different "where to look" habits (the previous word, the subject of the sentence, ...). Their 32-channel outputs are concatenated back to 128 channels in `atty`.
+The four heads each do this independently with their own slices of q/k/v, so different heads can learn different "where to look" habits (the previous word, the subject of the sentence, ...). Their 32-channel outputs are concatenated back to 128 channels in `attn_mix`.
 
 ### 1.6 Output projection and the first residual
 
-`matmul_forward(L->ap, L->atty, Wap, ...)` mixes the four heads' outputs (128 to 128). Then `residual_forward` computes `res2 = inp + ap`. The attention block's job is done: the stream now contains information gathered from earlier positions.
+`matmul_forward(L->ap, L->attn_mix, Wap, ...)` mixes the four heads' outputs (128 to 128). Then `residual_forward` computes `after_attn = inp + ap`. The attention block's job is done: the stream now contains information gathered from earlier positions.
 
 ### 1.7 The MLP (feed-forward) block
 
@@ -1263,9 +1263,9 @@ ln2 -> matmul to 4C = 512 numbers -> activation -> matmul back to 128 -> add to 
 
 * **Why 4x wider:** the wide middle layer gives room for many "feature detectors" (each hidden unit is one question about the token, e.g. "is this a farm animal?"). The usual transformer choice is 4x.
 * **Why an activation function:** without a non-linearity, two matmuls in a row collapse into one matmul, and no amount of depth would help. The activation (`act_forward`, definitions in `activations.c`) is GELU by default: roughly "pass positive values, squash negative ones, smoothly". In `mixed` mode each hidden unit `j` uses activation `j % 6` from a set of six. The code is the same, `act[j]` picks the function per column.
-* The result is added to the stream: `res3 = res2 + fp`. `res3` feeds the next layer.
+* The result is added to the stream: `block_out = after_attn + fp`. `block_out` feeds the next layer.
 
-(`M->abl_l`/`abl_j` is an analysis hook that zeroes one hidden unit to see what it did; ignore it normally.)
+(`M->ablate_layer`/`ablate_unit` is an analysis hook that zeroes one hidden unit to see what it did; ignore it normally.)
 
 ### 1.8 After the last layer: final norm, logits, softmax, loss
 
@@ -1273,10 +1273,10 @@ ln2 -> matmul to 4C = 512 numbers -> activation -> matmul back to 128 -> add to 
 
 ```
 xf     = LayerNorm(x_L)                          [N][C]     (lnf)
-logits = xf . wte^T                              [N][V]     (no bias)
+logits = xf . token_embedding^T                              [N][V]     (no bias)
 ```
 
-**Weight tying.** The output layer reuses the *same* `wte` table as the input embedding: logit `i` is the dot product of the final vector with the embedding of token `i`. Intuition: "the model emits a vector, and the token whose embedding points most the same way wins". It saves `V*C` parameters (131k here, a large share of a tiny model) and forces input and output meanings to agree.
+**Weight tying.** The output layer reuses the *same* `token_embedding` table as the input embedding: logit `i` is the dot product of the final vector with the embedding of token `i`. Intuition: "the model emits a vector, and the token whose embedding points most the same way wins". It saves `V*C` parameters (131k here, a large share of a tiny model) and forces input and output meanings to agree.
 
 The `V = 1024` logits per position are raw scores. A softmax (same trick as in attention, in `forward()`) turns them into probabilities `p_i`, which sum to 1.
 
@@ -1374,36 +1374,36 @@ dq   += scale * ds_j * k_j,   dk_j += scale * ds_j * q
 Softmax backward looks odd because every weight depends on every score (they must sum to 1); the `sum_k a_k da_k` term (`dot` in the code) is that coupling. The result is the gradient with respect to the *rotated* q/k, so `backward()` then calls `rope_rows(..., -1)`: the rotation is orthogonal, so its backward is the rotation by the opposite angle. Only keys in the sparse list received any weight, so only they get gradient.
 A subtle point in the code: attention backward is parallel over `(b, h)` only, never over `t`, because many different queries write into the same `dk[j]`/`dv[j]`; splitting over `t` would be a data race.
 
-**GELU / activation:** `dinp += f'(pre_activation) * dout`, element by element. That is why `fch` (the pre-activation) is saved as well as `fchg` (post). `act_d` in `activations.c` implements the product-rule derivative of the tanh-GELU formula.
+**GELU / activation:** `dinp += f'(pre_activation) * dout`, element by element. That is why `mlp_hidden` (the pre-activation) is saved as well as `mlp_activated` (post). `act_d` in `activations.c` implements the product-rule derivative of the tanh-GELU formula.
 
-**Embedding:** the forward pass copied row `tok` of `wte`. The backward pass is the reverse: add each position's gradient into the row of the token that produced it (`encoder_backward`: `e[i] += d[i]`). If the token "the" appears 40 times in the batch, its row collects 40 contributions. It is deliberately serial (no `omp`): equal tokens write the same row.
+**Embedding:** the forward pass copied row `tok` of `token_embedding`. The backward pass is the reverse: add each position's gradient into the row of the token that produced it (`encoder_backward`: `e[i] += d[i]`). If the token "the" appears 40 times in the batch, its row collects 40 contributions. It is deliberately serial (no `omp`): equal tokens write the same row.
 
 ### 3.4 Residual connections in backward
 
-Because `x3 = x2 + fp`, the gradient at `x3` goes both straight to `x2` (the skip) *and* back through the MLP. The code keeps one buffer, `dres`, holding "the gradient on the residual stream right now". Each branch computes its own gradient and its `layernorm_backward` call does `+=` onto `dres`: the skip contribution is already sitting there, the branch adds to it. "Gradient splits at a fork and sums at the join, in reverse."
+Because `x3 = x2 + fp`, the gradient at `x3` goes both straight to `x2` (the skip) *and* back through the MLP. The code keeps one buffer, `grad_residual`, holding "the gradient on the residual stream right now". Each branch computes its own gradient and its `layernorm_backward` call does `+=` onto `grad_residual`: the skip contribution is already sitting there, the branch adds to it. "Gradient splits at a fork and sums at the join, in reverse."
 
-The two matmul calls on the tied `wte` matter too: it gets gradient once from the output head (the first matmul in `backward`) and once from the embedding (the very last line). Both accumulate into `G->wte`.
+The two matmul calls on the tied `token_embedding` matter too: it gets gradient once from the output head (the first matmul in `backward`) and once from the embedding (the very last line). Both accumulate into `G->token_embedding`.
 
 ### 3.5 Why backward ACCUMULATES (`+=`), and why you must zero grads
 
 Almost every kernel adds into its gradient buffer instead of overwriting it. Reasons:
 
-* A tensor can be used twice (the stream, tied `wte`), so contributions *must* sum.
+* A tensor can be used twice (the stream, tied `token_embedding`), so contributions *must* sum.
 * The same weight gets contributions from every one of the `B*T` positions.
 * **Gradient accumulation** (`--accum N`): to simulate a bigger batch than memory allows, run `N` forward/backward micro-batches *without* clearing between them, then take one optimiser step. Each micro-batch is scaled by `gscale = 1/accum`, so the sum equals the gradient of the average loss over the big batch. Effective batch = `batch x accum`; memory is for only one micro-batch.
 
-The flip side: the caller (the training loop) **must zero `M->grads` once per optimiser step**. If you forget, yesterday's gradient is silently added to today's and the model is pushed in a stale direction. (The selftest does this explicitly: `memset(M.grads, 0, ...)` before every `backward`.) Per-layer scratch gradients inside `backward` (`dfchg`, `dln1`, ...) are cleared with `memset` for each layer because they are overwritten-by-accumulation too.
+The flip side: the caller (the training loop) **must zero `M->grads` once per optimiser step**. If you forget, yesterday's gradient is silently added to today's and the model is pushed in a stale direction. (The selftest does this explicitly: `memset(M.grads, 0, ...)` before every `backward`.) Per-layer scratch gradients inside `backward` (`grad_mlp_activated`, `grad_attn_norm`, ...) are cleared with `memset` for each layer because they are overwritten-by-accumulation too.
 
 ### 3.6 Why activations are stored (`acts_memory.c`)
 
-Backward needs the forward-pass intermediates: matmul-backward needs its input; layernorm-backward needs `inp`, `mean`, `rstd`; attention-backward needs `qkv` and the softmax weights `att`; the activation backward needs the pre-activation `fch`. There are two options:
+Backward needs the forward-pass intermediates: matmul-backward needs its input; layernorm-backward needs `inp`, `mean`, `rstd`; attention-backward needs `qkv` and the softmax weights `att`; the activation backward needs the pre-activation `mlp_hidden`. There are two options:
 
 * **Store them** (what this code does): fast, but memory grows with depth and batch.
 * **Recompute** them during backward (a.k.a. checkpointing): less memory, roughly 30% more compute. Not implemented here.
 
-`acts_alloc` allocates, per layer, the 15 buffers listed in `LayerActs`, plus the big `logits` and `probs` (`B*T*V` = 2048 x 1024 doubles = 16 MB each, the largest buffers because `V` is big). The gradient scratch (`dres`, `dlnf`, `dfchg`, ...) exists only when `training` is set and is **shared by all layers**: backward visits one layer at a time, so one set of scratch is enough.
+`acts_alloc` allocates, per layer, the 15 buffers listed in `LayerActs`, plus the big `logits` and `probs` (`B*T*V` = 2048 x 1024 doubles = 16 MB each, the largest buffers because `V` is big). The gradient scratch (`grad_residual`, `grad_final_norm`, `grad_mlp_activated`, ...) exists only when `training` is set and is **shared by all layers**: backward visits one layer at a time, so one set of scratch is enough.
 
-**Frozen layers and the shared scratch.** In progressive stacking, layers below `first_train` are frozen: they still run forward, but backward never goes there, so their saved activations would never be read. All of them point (`a->la[l] = &a->scratch`) at **one** `LayerActs` that each frozen layer overwrites in turn. Memory then scales with the number of *trainable* layers, not total depth. It is safe because (see the comment in `forward()`) a layer's input is last used by `residual_forward` before the layer writes its own `res3`, so the aliasing never clobbers live data. Backward for layer `first_train` reads its input from `la[l-1]->res3`, which is the scratch buffer holding the last frozen layer's output, still intact, since nothing ran after it. The selftest "freeze check" proves the gradients of the trainable layers are identical with and without freezing.
+**Frozen layers and the shared scratch.** In progressive stacking, layers below `first_trained_layer` are frozen: they still run forward, but backward never goes there, so their saved activations would never be read. All of them point (`a->la[l] = &a->scratch`) at **one** `LayerActs` that each frozen layer overwrites in turn. Memory then scales with the number of *trainable* layers, not total depth. It is safe because (see the comment in `forward()`) a layer's input is last used by `residual_forward` before the layer writes its own `block_out`, so the aliasing never clobbers live data. Backward for layer `first_trained_layer` reads its input from `la[l-1]->block_out`, which is the scratch buffer holding the last frozen layer's output, still intact, since nothing ran after it. The selftest "freeze check" proves the gradients of the trainable layers are identical with and without freezing.
 
 ### Try it (section 3)
 
@@ -1844,8 +1844,8 @@ not save Adam state; CLAUDE.md says this is harmless, and the warm-up below soft
 ### 2.3 Which weights train: `trainable_ranges`
 
 The flat parameter array is carved into **Ranges** (start, length, learning-rate multiplier,
-and rows/cols for matrices). `trainable_ranges(M, ft, n_act, train_emb, r)` lists the slices
-that train in this stage: layers `[ft, n_act)`, the final layernorm, and the embedding matrix if
+and rows/cols for matrices). `trainable_ranges(M, ft, active_layers, train_emb, r)` lists the slices
+that train in this stage: layers `[ft, active_layers)`, the final layernorm, and the embedding matrix if
 `train_emb`. Anything not in the list is skipped entirely by `adamw_step`: no gradient norm
 contribution, no moment update, no weight change. That is how freezing works (section 5). Under
 AdamW one whole layer is *one* range (its 12 tensors are contiguous in memory); under Muon it is
@@ -1853,7 +1853,7 @@ split into 9 ranges so the four big matrices can be treated as matrices.
 
 ### 2.4 Layer-wise learning rate (`--layer-decay F`)
 
-Each range has `lrmul = F^(n_act - 1 - layer)`: the top layer gets the full lr, the layer below
+Each range has `lr_multiplier = F^(active_layers - 1 - layer)`: the top layer gets the full lr, the layer below
 gets `F` times it, and so on down; the embedding is treated as one more layer below layer 0.
 With `F = 0.8` and 6 layers, layer 0 gets `0.8^5 = 0.33` of the top rate. The idea (from
 fine-tuning practice) is that lower layers hold general, reusable features and should change
@@ -2031,8 +2031,8 @@ the schedule state is not saved (an automatic resume file is on the open-items l
 detect it we keep some text the model never trains on:
 
 - `data_split()` in `src/data.c` holds out the last `val_frac` (default 1%) of the tokens as
-  the **validation set** (`nval`). `get_batch` draws training windows only from before that tail
-  (`o = rnd32() % (ndata - nval - T - 1)`).
+  the **validation set** (`val_token_count`). `get_batch` draws training windows only from before that tail
+  (`o = rnd32() % (token_count - val_token_count - T - 1)`).
 - Every 50 steps `val_loss()` runs `val_batches` (default 4) fixed windows from the tail
   through `forward()` only (no backward, no update) and prints the mean loss as `val`.
 - Training loss falling while val loss rises means memorizing. Val loss is the number to trust.
@@ -2125,7 +2125,7 @@ command line: `--stages 2,4,8 --steps 300,300,600` (layers in each stage, steps 
 
 1. The parameter array is allocated once at the **final** depth (`model_init` in `model.c`). More
    layers "turn on" simply because `depth` passed to `forward`/`train_steps` gets bigger.
-2. **Identity init.** In `model_init`, each layer's output projections (`apw`, `fpw`) and all
+2. **Identity init.** In `model_init`, each layer's output projections (`attn_proj_weight`, `mlp_down_weight`) and all
    biases start at 0. A transformer block computes `x + attention(x) + mlp(x)` (the "residual"
    form), so with those zeros the block computes `x + 0 + 0 = x`. A freshly turned-on layer
    changes nothing: the loss does not jump at growth time. Gradients can still reach the zero
@@ -2578,7 +2578,7 @@ which is what makes the template caveat (section 1.4) matter.
 ### 9.1 What
 
 `analyze()` asks, "Which hidden units does the trained model really depend on?" It only works
-with `--mixed-act`, where hidden unit `j` in every MLP uses activation `j % NACT` (gelu, relu2,
+with `--mixed-act`, where hidden unit `j` in every MLP uses activation `j % NUM_ACTIVATIONS` (gelu, relu2,
 tanh, silu, linear, sigmoid), so the model has units of several kinds. (Without it every unit is
 gelu and the tool says so and exits.)
 
@@ -2589,7 +2589,7 @@ An **ablation** removes a component and watches what breaks:
 1. Take one fixed batch, compute the baseline loss.
 2. For each layer `l` and each hidden unit `j` (4C units per layer, so `L * 4C` forward
    passes in total), set that unit's output to 0 for all positions
-   (the hook is `M->abl_l`/`M->abl_j` inside `forward()`) and recompute the loss on the *same*
+   (the hook is `M->ablate_layer`/`M->ablate_unit` inside `forward()`) and recompute the loss on the *same*
    batch.
 3. `delta = loss_ablated - loss_baseline` (in nats; the table shows milli-nats). Sum
    per activation type and divide by the number of units of that type.

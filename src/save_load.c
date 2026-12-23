@@ -15,127 +15,82 @@
 /* ------------------------------------------------------------------ save / load / generate / chat */
 /* Write b to "path.tmp", then rename it over path, so a failed or interrupted write (full disk, power cut) never leaves a
  * half-written model and the previous file stays intact. Returns 0 on success, -1 on failure (the temporary file is removed). */
-int write_file_atomic(const char *path, const unsigned char *b, size_t len)
+int write_file_atomic(const char *path, const unsigned char *buffer, size_t length)
 {
-    struct stat st;
-    int exists = stat(path, &st) == 0;
-    if (exists && !S_ISREG(st.st_mode)) /* a device or pipe: write straight to it, never rename over it */
+    struct stat file_info; int exists = stat(path, &file_info) == 0;
+    if (exists && !S_ISREG(file_info.st_mode))                   /* a device or pipe: write straight to it, never rename over it */
     {
-        FILE *d = fopen(path, "wb");
-        if (!d)
-            return -1;
-        int good = fwrite(b, 1, len, d) == len;
-        if (fclose(d) != 0)
-            good = 0;
+        FILE *device = fopen(path, "wb"); if (!device) return -1;
+        int good = fwrite(buffer, 1, length, device) == length; if (fclose(device) != 0) good = 0;
         return good ? 0 : -1;
     }
-    char *target = exists ? realpath(path, NULL) : NULL; /* a symlink keeps pointing at the (updated) model */
-    if (target)
-        path = target;
-    size_t tn = strlen(path) + 5;
-    char *tmp = malloc(tn);
-    if (!tmp)
+    char *target = exists ? realpath(path, NULL) : NULL;  /* a symlink keeps pointing at the (updated) model */
+    if (target) path = target;
+    size_t tmp_size = strlen(path) + 5; char *tmp_path = malloc(tmp_size); if (!tmp_path) { free(target); return -1; }
+    snprintf(tmp_path, tmp_size, "%s.tmp", path);
+    FILE *file = fopen(tmp_path, "wb"); int ok = 0;
+    if (file)
     {
-        free(target);
-        return -1;
+        ok = fwrite(buffer, 1, length, file) == length;
+        if (fclose(file) != 0) ok = 0;                       /* exactly one fclose per successful fopen */
+        if (ok && rename(tmp_path, path) != 0) ok = 0;
+        if (!ok) remove(tmp_path);
     }
-    snprintf(tmp, tn, "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    int ok = 0;
-    if (f)
-    {
-        ok = fwrite(b, 1, len, f) == len;
-        if (fclose(f) != 0)
-            ok = 0; /* exactly one fclose per successful fopen */
-        if (ok && rename(tmp, path) != 0)
-            ok = 0;
-        if (!ok)
-            remove(tmp);
-    }
-    free(tmp);
-    free(target);
-    return ok ? 0 : -1;
+    free(tmp_path); free(target); return ok ? 0 : -1;
 }
 /* Write M to path (see model_io.c for the format). Exits on failure. */
-void save_model(const Model *M, const char *path)
+void save_model(const Model *model, const char *path)
 {
-    size_t len;
-    unsigned char *b = model_to_buf(M, &len);
-    if (!b || write_file_atomic(path, b, len))
+    size_t length; unsigned char *buffer = model_to_buf(model, &length);
+    if (!buffer || write_file_atomic(path, buffer, length))
     {
-        fprintf(stderr, "cannot save %s\n", path);
-        exit(1);
+        fprintf(stderr, "cannot save %s\n", path); exit(1);
     }
-    free(b);
-    printf("saved %s (%.1f MB)\n", path, M->n * sizeof(real) / 1e6);
+    free(buffer);
+    printf("saved %s (%.1f MB)\n", path, model->param_count * sizeof(real) / 1e6);
 }
 /* Read the whole file, then rebuild M from it. Exits with a message on any problem. */
-void load_model(Model *M, const char *path)
+void load_model(Model *model, const char *path)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f)
+    FILE *file = fopen(path, "rb"); if (!file)
     {
-        perror(path);
-        exit(1);
+        perror(path); exit(1);
     }
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char *b = malloc(n > 0 ? (size_t)n : 1);
-    char err[128];
-    if (n <= 0 || !b || fread(b, 1, (size_t)n, f) != (size_t)n)
+    fseek(file, 0, SEEK_END); long file_size = ftell(file); fseek(file, 0, SEEK_SET);
+    unsigned char *buffer = malloc(file_size > 0 ? (size_t)file_size : 1); char error[128];
+    if (file_size <= 0 || !buffer || fread(buffer, 1, (size_t)file_size, file) != (size_t)file_size)
     {
-        fprintf(stderr, "cannot read %s\n", path);
-        exit(1);
+        fprintf(stderr, "cannot read %s\n", path); exit(1);
     }
-    fclose(f);
-    if (model_from_buf(M, b, (size_t)n, err, sizeof err))
+    fclose(file);
+    if (model_from_buf(model, buffer, (size_t)file_size, error, sizeof error))
     {
-        fprintf(stderr, "%s: %s\n", path, err);
-        exit(1);
+        fprintf(stderr, "%s: %s\n", path, error); exit(1);
     }
-    free(b);
+    free(buffer);
 }
 /* Make room for more layers: new model with newL layers, old weights copied in,
  * new layers start as identity blocks (zero output projections). The tokenizer moves over.
  * Because identity blocks add nothing to the residual stream, the output of the resized
  * model equals the old one (see model.c). Gradients and Adam moments are NOT carried over:
  * they restart at zero for the new, larger model. Assumes newL >= M->c.L. */
-void model_resize(Model *M, int newL)
+void model_resize(Model *model, int new_layers)
 {
-    if (newL < M->c.L || newL > MAXL)
+    if (new_layers < model->config.num_layers || new_layers > MAX_LAYERS)
     {
-        fprintf(stderr, "model_resize: invalid depth %d (current %d, max %d)\n", newL, M->c.L, MAXL);
-        exit(1);
+        fprintf(stderr, "model_resize: invalid depth %d (current %d, max %d)\n", new_layers, model->config.num_layers, MAX_LAYERS); exit(1);
     }
-    if (M->lora)
-    {
-        printf("note: LoRA adapter merged into the weights before growing\n");
-        lora_merge(M);
-    }
-    Model N;
-    Config c = M->c;
-    c.L = newL;
-    model_init(&N, &c, 0.02);
-    set_act_mode(&N, M->mixed);
-    N.optim = M->optim;
-    size_t C = c.C, ls = layer_size(&c);
-    /* wte, then the old layers (one memcpy each, a layer is contiguous), then the final layernorm
-     * (lnfw and lnfb are adjacent). The new layers l >= old L keep their identity init.
+    if (model->lora) { printf("note: LoRA adapter merged into the weights before growing\n"); lora_merge(model); }
+    Model resized; Config config = model->config; config.num_layers = new_layers; model_init(&resized, &config, 0.02); set_act_mode(&resized, model->mixed_activations); resized.optimizer = model->optimizer;
+    size_t embed_dim = config.embed_dim, layer_params = layer_size(&config);
+    /* token_embedding, then the old layers (one memcpy each, a layer is contiguous), then the final layernorm
+     * (final_norm_gain and final_norm_bias are adjacent). The new layers l >= old L keep their identity init.
      * Old layers keep their index; the new identity layers sit on top, just before lnf. */
-    memcpy(N.P.wte, M->P.wte, (size_t)c.V * C * sizeof(real));
-    for (int l = 0; l < M->c.L; l++)
-        memcpy(N.P.l[l].ln1w, M->P.l[l].ln1w, ls * sizeof(real));
-    memcpy(N.P.lnfw, M->P.lnfw, 2 * C * sizeof(real));
-    N.tok = M->tok; /* ownership moves; clear the old pointers */
-    memset(&M->tok, 0, sizeof M->tok);
+    memcpy(resized.weights.token_embedding, model->weights.token_embedding, (size_t)config.vocab_size * embed_dim * sizeof(real));
+    for (int layer = 0; layer < model->config.num_layers; layer++) memcpy(resized.weights.layers[layer].attn_norm_gain, model->weights.layers[layer].attn_norm_gain, layer_params * sizeof(real));
+    memcpy(resized.weights.final_norm_gain, model->weights.final_norm_gain, 2 * embed_dim * sizeof(real));
+    resized.tokenizer = model->tokenizer;                                                 /* ownership moves; clear the old pointers */ memset(&model->tokenizer, 0, sizeof model->tokenizer);
     /* release the old model's buffers (its tokenizer already moved) and take over the new one */
-    free(M->params);
-    free(M->grads);
-    free(M->m);
-    free(M->v);
-    free(M->act);
-    free(M->rcos);
-    free(M->rsin);
-    *M = N;
+    free(model->params); free(model->grads); free(model->adam_mean); free(model->adam_variance); free(model->activation_ids); free(model->rope_cos); free(model->rope_sin);
+    *model = resized;
 }

@@ -5,7 +5,7 @@
  * Backpropagation applies the chain rule layer by layer from the loss backwards: given
  * dout = dLoss/dout of a kernel, each kernel computes dLoss/dinp (to hand to the previous
  * kernel) and dLoss/dparams. All gradients ACCUMULATE with += (a tensor can be used twice,
- * e.g. the residual stream or the tied wte), so buffers must be zeroed before a backward pass.
+ * e.g. the residual stream or the tied token_embedding), so buffers must be zeroed before a backward pass.
  *
  * MATMUL (out = inp W^T + b, inp (N,Ci), W (Co,Ci), out (N,Co)):
  *     out[n,j] = sum_i inp[n,i] W[j,i] + b[j]
@@ -35,167 +35,145 @@
  * ACTIVATION: dinp = f'(pre-activation) * dout, elementwise (see activations.c).
  */
 #include "sgpt.h"
-#include "blas_helpers.h" /* optional CBLAS path, built only with -DHAVE_BLAS */
+#include "blas_helpers.h"   /* optional CBLAS path, built only with -DHAVE_BLAS */
 
 /* ------------------------------------------------------------------ kernels (backward) */
 /* Embedding backward: scatter-add each position's gradient into the row of the token it came from.
  * Serial on purpose: the same token id can appear many times, so parallel writes would race. */
-void encoder_backward(real *dwte, const real *dout, const int *tok, int B, int T, int C)
+void encoder_backward(real *grad_embedding, const real *grad_out, const int *tokens, int batch_size, int seq_len, int embed_dim)
 {
-    for (int b = 0; b < B; b++)
-        for (int t = 0; t < T; t++)
-        {
-            const real *d = dout + ((size_t)b * T + t) * C;
-            real *e = dwte + (size_t)tok[b * T + t] * C;
-            for (int i = 0; i < C; i++)
-                e[i] += d[i];
-        }
+    for (int batch = 0; batch < batch_size; batch++) for (int position = 0; position < seq_len; position++)
+    {
+        const real *grad_row = grad_out + ((size_t)batch * seq_len + position) * embed_dim; real *embedding_grad_row = grad_embedding + (size_t)tokens[batch * seq_len + position] * embed_dim;
+        for (int i = 0; i < embed_dim; i++) embedding_grad_row[i] += grad_row[i];
+    }
 }
 /* Needs the saved inp, mean and rstd from the forward pass (xhat is recomputed, not stored). */
-void layernorm_backward(real *dinp, real *dw, real *db, const real *dout, const real *inp,
-                        const real *w, const real *mean, const real *rstd, int N, int C)
-{
-    for (int n = 0; n < N; n++)
+void layernorm_backward(real *grad_input, real *grad_gain, real *grad_bias, const real *grad_out, const real *input,
+                               const real *gain, const real *mean, const real *inv_std, int num_rows, int embed_dim)
+                               {
+    for (int row = 0; row < num_rows; row++)
     {
-        const real *d = dout + (size_t)n * C, *x = inp + (size_t)n * C;
-        real *di = dinp + (size_t)n * C;
-        real m = mean[n], s = rstd[n], a = 0, b = 0;
-        for (int i = 0; i < C; i++)
+        const real *grad_row = grad_out + (size_t)row * embed_dim, *in_row = input + (size_t)row * embed_dim; real *grad_in_row = grad_input + (size_t)row * embed_dim;
+        real mean_val = mean[row], inv_std_val = inv_std[row], grad_sum = 0, grad_dot = 0;
+        for (int i = 0; i < embed_dim; i++)
         {
-            real nm = (x[i] - m) * s, dn = w[i] * d[i];
-            a += dn;
-            b += dn * nm;
+            real normalized = (in_row[i] - mean_val) * inv_std_val, grad_normalized = gain[i] * grad_row[i]; grad_sum += grad_normalized; grad_dot += grad_normalized * normalized;
         }
-        a /= C;
-        b /= C;
-        for (int i = 0; i < C; i++)
+        grad_sum /= embed_dim; grad_dot /= embed_dim;
+        for (int i = 0; i < embed_dim; i++)
         {
-            real nm = (x[i] - m) * s, dn = w[i] * d[i];
-            db[i] += d[i];
-            dw[i] += nm * d[i];
-            di[i] += (dn - a - nm * b) * s;
+            real normalized = (in_row[i] - mean_val) * inv_std_val, grad_normalized = gain[i] * grad_row[i];
+            grad_bias[i] += grad_row[i]; grad_gain[i] += normalized * grad_row[i];
+            grad_in_row[i] += (grad_normalized - grad_sum - normalized * grad_dot) * inv_std_val;
         }
     }
 }
 /* dW or dB may be NULL (frozen); dinp may be NULL. Everything accumulates (+=). */
-void matmul_backward(real *dinp, real *dW, real *dB, const real *dout, const real *inp, const real *W,
-                     int N, int Ci, int Co)
-{
+void matmul_backward(real *grad_input, real *grad_weight, real *grad_bias, const real *grad_out, const real *input, const real *weight,
+                            int num_rows, int in_dim, int out_dim)
+                            {
 #ifdef HAVE_BLAS
-    if (dinp)
-        sgpt_gemm(CblasNoTrans, CblasNoTrans, N, Ci, Co,
-                  (real)1.0, dout, Co, W, Ci, (real)1.0, dinp, Ci);
-    if (dW)
-        sgpt_gemm(CblasTrans, CblasNoTrans, Co, Ci, N,
-                  (real)1.0, dout, Co, inp, Ci, (real)1.0, dW, Ci);
-    if (dB)
+    if (grad_input)
+        sgpt_gemm(CblasNoTrans, CblasNoTrans, num_rows, in_dim, out_dim,
+                  (real)1.0, grad_out, out_dim, weight, in_dim, (real)1.0, grad_input, in_dim);
+    if (grad_weight)
+        sgpt_gemm(CblasTrans, CblasNoTrans, out_dim, in_dim, num_rows,
+                  (real)1.0, grad_out, out_dim, input, in_dim, (real)1.0, grad_weight, in_dim);
+    if (grad_bias)
     {
-#pragma omp parallel for if ((size_t)N * Co > 65536)
-        for (int j = 0; j < Co; j++)
+        #pragma omp parallel for if((size_t)num_rows * out_dim > 65536)
+        for (int out_col = 0; out_col < out_dim; out_col++)
         {
-            double sum = 0.0;
-            for (int n = 0; n < N; n++)
-                sum += (double)dout[(size_t)n * Co + j];
-            dB[j] += (real)sum;
+            double total = 0.0;
+            for (int row = 0; row < num_rows; row++) total += (double)grad_out[(size_t)row * out_dim + out_col];
+            grad_bias[out_col] += (real)total;
         }
     }
 #else
-    if (dinp)
-    { /* dinp = dout . W; parallel over rows n (no write conflicts) */
-#pragma omp parallel for
-        for (int n = 0; n < N; n++)
+    if (grad_input)
+    {                                   /* dinp = dout . W; parallel over rows n (no write conflicts) */
+        #pragma omp parallel for
+        for (int row = 0; row < num_rows; row++)
         {
-            real *di = dinp + (size_t)n * Ci;
-            for (int j = 0; j < Co; j++)
+            real *grad_in_row = grad_input + (size_t)row * in_dim;
+            for (int out_col = 0; out_col < out_dim; out_col++)
             {
-                real g = dout[(size_t)n * Co + j];
-                const real *w = W + (size_t)j * Ci;
-                for (int i = 0; i < Ci; i++)
-                    di[i] += g * w[i];
+                real grad = grad_out[(size_t)row * out_dim + out_col]; const real *weight_row = weight + (size_t)out_col * in_dim;
+                for (int i = 0; i < in_dim; i++) grad_in_row[i] += grad * weight_row[i];
             }
         }
     }
-    if (dW || dB)
-    { /* dW = dout^T . inp, dB = column sums of dout;
-       * parallel over output units j so each thread owns row j of dW */
-#pragma omp parallel for
-        for (int j = 0; j < Co; j++)
+    if (grad_weight || grad_bias)
+    {                               /* dW = dout^T . inp, dB = column sums of dout;
+                                                   * parallel over output units j so each thread owns row j of dW */
+        #pragma omp parallel for
+        for (int out_col = 0; out_col < out_dim; out_col++)
         {
-            real *dw = dW ? dW + (size_t)j * Ci : NULL, db = 0;
-            for (int n = 0; n < N; n++)
+            real *grad_weight_row = grad_weight ? grad_weight + (size_t)out_col * in_dim : NULL, bias_sum = 0;
+            for (int row = 0; row < num_rows; row++)
             {
-                real g = dout[(size_t)n * Co + j];
-                db += g;
-                if (dw)
+                real grad = grad_out[(size_t)row * out_dim + out_col]; bias_sum += grad;
+                if (grad_weight_row)
                 {
-                    const real *x = inp + (size_t)n * Ci;
-                    for (int i = 0; i < Ci; i++)
-                        dw[i] += g * x[i];
+                    const real *in_row = input + (size_t)row * in_dim; for (int i = 0; i < in_dim; i++) grad_weight_row[i] += grad * in_row[i];
                 }
             }
-            if (dB)
-                dB[j] += db;
+            if (grad_bias) grad_bias[out_col] += bias_sum;
         }
     }
 #endif
 }
-/* Gradient w.r.t. the (already rotated) q, k and v, accumulated into dqkv (B,T,3C).
+/* Gradient w.r.t. the (already rotated) q, k and v, accumulated into grad_qkv (B,T,3C).
  * The caller undoes the rotation on dq, dk. Needs the saved qkv and att (softmax weights).
  * Parallel over (b,h) only: a key position receives gradient from many later queries, so
  * splitting over t would race on dk/dv; within one (b,h) the loop over t is serial. */
-void attention_backward(real *dqkv, const real *dout, const real *qkv, const real *att, int B, int T, int C, int NH, Sparse sp)
+void attention_backward(real *grad_qkv, const real *grad_out, const real *qkv, const real *attn_probs, int batch_size, int seq_len, int embed_dim, int num_heads, Sparse sparse)
 {
-    int hs = C / NH;
-    real scale = 1 / sqrt((real)hs);
-#pragma omp parallel for collapse(2)
-    for (int b = 0; b < B; b++)
-        for (int h = 0; h < NH; h++)
+    int head_size = embed_dim / num_heads; real scale = 1 / sqrt((real)head_size);
+    #pragma omp parallel for collapse(2)
+    for (int batch = 0; batch < batch_size; batch++) for (int head = 0; head < num_heads; head++)
+    {
+        real grad_probs[MAX_SEQ_LEN]; int key_indices[MAX_SEQ_LEN];
+        for (int position = 0; position < seq_len; position++)
         {
-            real datt[MAXT];
-            int idx[MAXT];
-            for (int t = 0; t < T; t++)
+            int num_keys = sparse_keys(position, sparse.window, sparse.stride, sparse.sink_count, key_indices);
+            const real *probs = attn_probs + (((size_t)batch * num_heads + head) * seq_len + position) * sparse.max_keys;
+            const real *grad_row = grad_out + ((size_t)batch * seq_len + position) * embed_dim + head * head_size;
+            const real *query = qkv + ((size_t)batch * seq_len + position) * 3 * embed_dim + head * head_size;
+            real *grad_query = grad_qkv + ((size_t)batch * seq_len + position) * 3 * embed_dim + head * head_size;
+            real weighted_sum = 0;                              /* sum_k a_k * da_k, the softmax-backward correction */
+            for (int key_num = 0; key_num < num_keys; key_num++)
             {
-                int n = sparse_keys(t, sp.win, sp.stride, sp.sink, idx);
-                const real *a = att + (((size_t)b * NH + h) * T + t) * sp.km;
-                const real *d = dout + ((size_t)b * T + t) * C + h * hs;
-                const real *q = qkv + ((size_t)b * T + t) * 3 * C + h * hs;
-                real *dq = dqkv + ((size_t)b * T + t) * 3 * C + h * hs;
-                real dot = 0; /* sum_k a_k * da_k, the softmax-backward correction */
-                for (int ci = 0; ci < n; ci++)
+                const real *value = qkv + ((size_t)batch * seq_len + key_indices[key_num]) * 3 * embed_dim + 2 * embed_dim + head * head_size;
+                real *grad_value = grad_qkv + ((size_t)batch * seq_len + key_indices[key_num]) * 3 * embed_dim + 2 * embed_dim + head * head_size;
+                real sum = 0;
+                for (int i = 0; i < head_size; i++)
                 {
-                    const real *v = qkv + ((size_t)b * T + idx[ci]) * 3 * C + 2 * C + h * hs;
-                    real *dv = dqkv + ((size_t)b * T + idx[ci]) * 3 * C + 2 * C + h * hs;
-                    real s = 0;
-                    for (int i = 0; i < hs; i++)
-                    {
-                        s += d[i] * v[i];
-                        dv[i] += a[ci] * d[i];
-                    }
-                    datt[ci] = s;
-                    dot += a[ci] * s;
+                    sum += grad_row[i] * value[i]; grad_value[i] += probs[key_num] * grad_row[i];
                 }
-                for (int ci = 0; ci < n; ci++)
+                grad_probs[key_num] = sum; weighted_sum += probs[key_num] * sum;
+            }
+            for (int key_num = 0; key_num < num_keys; key_num++)
+            {
+                const real *key = qkv + ((size_t)batch * seq_len + key_indices[key_num]) * 3 * embed_dim + embed_dim + head * head_size;
+                real *grad_key = grad_qkv + ((size_t)batch * seq_len + key_indices[key_num]) * 3 * embed_dim + embed_dim + head * head_size;
+                real grad_score = probs[key_num] * (grad_probs[key_num] - weighted_sum) * scale;      /* softmax backward, then scale */
+                for (int i = 0; i < head_size; i++)
                 {
-                    const real *k = qkv + ((size_t)b * T + idx[ci]) * 3 * C + C + h * hs;
-                    real *dk = dqkv + ((size_t)b * T + idx[ci]) * 3 * C + C + h * hs;
-                    real g = a[ci] * (datt[ci] - dot) * scale; /* softmax backward, then scale */
-                    for (int i = 0; i < hs; i++)
-                    {
-                        dq[i] += g * k[i];
-                        dk[i] += g * q[i];
-                    }
+                    grad_query[i] += grad_score * key[i]; grad_key[i] += grad_score * query[i];
                 }
             }
         }
+    }
 }
-/* dinp += f'(inp) * dout elementwise; inp is the saved PRE-activation (fch). */
-void act_backward(real *dinp, const real *inp, const real *dout, int rows, int H, const unsigned char *act)
+/* dinp += f'(inp) * dout elementwise; inp is the saved PRE-activation (mlp_hidden). */
+void act_backward(real *grad_input, const real *input, const real *grad_out, int rows, int hidden_dim, const unsigned char *activation_ids)
 {
-#pragma omp parallel for
-    for (int r = 0; r < rows; r++)
+    #pragma omp parallel for
+    for (int row = 0; row < rows; row++)
     {
-        size_t o = (size_t)r * H;
-        for (int j = 0; j < H; j++)
-            dinp[o + j] += act_d(act[j], inp[o + j]) * dout[o + j];
+        size_t offset = (size_t)row * hidden_dim;
+        for (int unit = 0; unit < hidden_dim; unit++) grad_input[offset + unit] += act_d(activation_ids[unit], input[offset + unit]) * grad_out[offset + unit];
     }
 }

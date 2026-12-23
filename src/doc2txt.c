@@ -555,7 +555,7 @@ static int convert_file(const char *path, Buf *out)
     else if (ext_is(path, "htm") || ext_is(path, "html")) html_text(d, n, out);
     else if (ext_is(path, "cha"))                       /* CHILDES transcript: parent = User, child = Assistant (childes.c) */
     {
-        char *dlg = cha_to_dialogue(d, n, 6, topt.reverse_roles); size_t m; uint32_t *cp = to_cps((unsigned char *)dlg, strlen(dlg), &m);
+        char *dlg = cha_to_dialogue(d, n, 6, train_options.reverse_roles); size_t m; uint32_t *cp = to_cps((unsigned char *)dlg, strlen(dlg), &m);
         for (size_t i = 0; i < m; i++) emit_cp(out, cp[i]);
         free(cp); free(dlg);
     }

@@ -14,8 +14,8 @@
  *
  * Because of the "+", the identity path is always open: gradients flow straight down the
  * stream and a freshly added block can start as (near) identity (see model.c / stacking.c).
- * After the last block: lnf = LN(x); logits = lnf . wte^T. The output head REUSES the token
- * embedding matrix wte (V,C) ("tied embeddings", see forward_backward.c); there is no
+ * After the last block: lnf = LN(x); logits = lnf . token_embedding^T. The output head REUSES the token
+ * embedding matrix token_embedding (V,C) ("tied embeddings", see forward_backward.c); there is no
  * separate output matrix. softmax(logits) is the next-token distribution.
  *
  * MULTI-HEAD CAUSAL SELF-ATTENTION
@@ -51,38 +51,33 @@
 
 /* Upper bound km on the number of keys any query can have; sizes the att buffers (acts_memory.c).
  * Dense: T. Sparse: window + sinks + at most T/stride strided keys, +1 slack, capped at T. */
-int sparse_km(int T, int win, int stride, int sink)
+int sparse_km(int seq_len, int window, int stride, int sink_count)
 {
-    if (win <= 0 || win >= T)
-        return T;
-    int k = win + sink + (stride > 0 ? T / stride : 0) + 1;
-    return k < T ? k : T;
+    if (window <= 0 || window >= seq_len) return seq_len;
+    int max_keys = window + sink_count + (stride > 0 ? seq_len / stride : 0) + 1;
+    return max_keys < seq_len ? max_keys : seq_len;
 }
 /* Write the allowed keys of query t into idx in increasing order; returns how many.
  * Costs O(number of keys), not O(t). */
-int sparse_keys(int t, int win, int stride, int sink, int *idx)
+int sparse_keys(int position, int window, int stride, int sink_count, int *key_indices)
 {
-    int n = 0;
+    int num_keys = 0;
     /* dense, or the window still covers everything from position 0: all of 0..t */
-    if (win <= 0 || t < win)
+    if (window <= 0 || position < window)
     {
-        for (int j = 0; j <= t; j++)
-            idx[n++] = j;
-        return n;
+        for (int key_pos = 0; key_pos <= position; key_pos++) key_indices[num_keys++] = key_pos;
+        return num_keys;
     }
-    int lo = t - win + 1; /* the window is [lo, t], lo >= 1 here */
-    for (int j = 0; j < sink && j < lo; j++)
-        idx[n++] = j; /* sinks below the window */
+    int window_start = position - window + 1;                                      /* the window is [lo, t], lo >= 1 here */
+    for (int key_pos = 0; key_pos < sink_count && key_pos < window_start; key_pos++) key_indices[num_keys++] = key_pos;     /* sinks below the window */
     if (stride > 0)
-    { /* t - k*stride, in [sink, lo) */
+    {                                          /* t - k*stride, in [sink, lo) */
         /* k = 1.. counts strides back from t. kmin is the first k that lands left of the window
          * (t - k*stride < lo); kmax the last k that is still >= sink (those < sink are already
          * listed as sinks). Looping k downward makes the indices come out increasing. */
-        int kmin = (t - lo) / stride + 1, kmax = t >= sink ? (t - sink) / stride : -1;
-        for (int k = kmax; k >= kmin; k--)
-            idx[n++] = t - k * stride;
+        int first_step = (position - window_start) / stride + 1, last_step = position >= sink_count ? (position - sink_count) / stride : -1;
+        for (int step = last_step; step >= first_step; step--) key_indices[num_keys++] = position - step * stride;
     }
-    for (int j = lo; j <= t; j++)
-        idx[n++] = j;
-    return n;
+    for (int key_pos = window_start; key_pos <= position; key_pos++) key_indices[num_keys++] = key_pos;
+    return num_keys;
 }
