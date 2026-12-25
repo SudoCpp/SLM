@@ -87,7 +87,7 @@ endfunction()
 # One source file per task (see src/sgpt.h for the shared declarations).
 set(SGPT_SOURCES
   src/rng.c src/tokenizer.c src/model.c src/sparse_attention.c src/activations.c
-  src/kernels_forward.c src/kernels_backward.c src/acts_memory.c src/forward_backward.c
+  src/auto_act.c src/explain.c src/preference.c src/kernels_forward.c src/kernels_backward.c src/acts_memory.c src/forward_backward.c
   src/optimizer.c src/lora.c src/distill.c src/facts.c src/stacking.c src/data.c src/model_io.c src/database.c src/save_load.c
   src/kv_generate.c src/doc2txt.c src/childes.c src/train.c src/analyze.c src/selftest.c src/tui.c src/main.c)
 

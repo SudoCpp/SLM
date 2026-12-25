@@ -53,7 +53,8 @@
  * Dense: T. Sparse: window + sinks + at most T/stride strided keys, +1 slack, capped at T. */
 int sparse_km(int seq_len, int window, int stride, int sink_count)
 {
-    if (window <= 0 || window >= seq_len) return seq_len;
+    if (window <= 0 || window >= seq_len)
+        return seq_len;
     int max_keys = window + sink_count + (stride > 0 ? seq_len / stride : 0) + 1;
     return max_keys < seq_len ? max_keys : seq_len;
 }
@@ -65,19 +66,23 @@ int sparse_keys(int position, int window, int stride, int sink_count, int *key_i
     /* dense, or the window still covers everything from position 0: all of 0..t */
     if (window <= 0 || position < window)
     {
-        for (int key_pos = 0; key_pos <= position; key_pos++) key_indices[num_keys++] = key_pos;
+        for (int key_pos = 0; key_pos <= position; key_pos++)
+            key_indices[num_keys++] = key_pos;
         return num_keys;
     }
-    int window_start = position - window + 1;                                      /* the window is [lo, t], lo >= 1 here */
-    for (int key_pos = 0; key_pos < sink_count && key_pos < window_start; key_pos++) key_indices[num_keys++] = key_pos;     /* sinks below the window */
+    int window_start = position - window + 1; /* the window is [lo, t], lo >= 1 here */
+    for (int key_pos = 0; key_pos < sink_count && key_pos < window_start; key_pos++)
+        key_indices[num_keys++] = key_pos; /* sinks below the window */
     if (stride > 0)
-    {                                          /* t - k*stride, in [sink, lo) */
+    { /* t - k*stride, in [sink, lo) */
         /* k = 1.. counts strides back from t. kmin is the first k that lands left of the window
          * (t - k*stride < lo); kmax the last k that is still >= sink (those < sink are already
          * listed as sinks). Looping k downward makes the indices come out increasing. */
         int first_step = (position - window_start) / stride + 1, last_step = position >= sink_count ? (position - sink_count) / stride : -1;
-        for (int step = last_step; step >= first_step; step--) key_indices[num_keys++] = position - step * stride;
+        for (int step = last_step; step >= first_step; step--)
+            key_indices[num_keys++] = position - step * stride;
     }
-    for (int key_pos = window_start; key_pos <= position; key_pos++) key_indices[num_keys++] = key_pos;
+    for (int key_pos = window_start; key_pos <= position; key_pos++)
+        key_indices[num_keys++] = key_pos;
     return num_keys;
 }

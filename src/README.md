@@ -8,6 +8,7 @@ Read in this order (each file only depends on the ones above it, plus `sgpt.h`):
 | rng.c | random numbers, hash |
 | tokenizer.c | byte-level BPE: train merges, encode |
 | blas_helpers.h | optional CBLAS calls, used only when built with `-DHAVE_BLAS` |
+| auto_act.c | picks an activation function for every node during training (`--auto-act`) |
 | model.c | parameter layout, initialization (identity init) |
 | sparse_attention.c | which keys each query may attend to |
 | activations.c | the 6 per-unit activation functions + derivatives |
@@ -119,3 +120,6 @@ In a timed run the step count is ignored; the learning rate warms up for 50 step
 its minimum when time is up. The limit ends the run the same way Ctrl-C does, and a final checkpoint is always written
 (to the model file in use, else `checkpoint.bin`); progress and the time left are printed every 50 steps, together with the
 validation loss. Ctrl-C ends a timed run early and also writes the checkpoint.
+
+- `explain.c`: the `--explain` view of tokens, attention, per-layer guesses and probabilities.
+- `preference.c`: preference training on Good/Bad pairs (`--prefer`).

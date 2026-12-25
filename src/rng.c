@@ -11,11 +11,16 @@
 
 /* ------------------------------------------------------------------ rng */
 uint64_t rng_state = 1337;
+/* --seed N: the same seed repeats a run exactly (on the same machine, build and thread count); another seed gives another
+ * random start, other batches and other samples. The generator cannot start from 0, so 0 is replaced. */
+void seed_random(unsigned long long seed) { rng_state = seed ? (uint64_t)seed : 0x9E3779B97F4A7C15ULL; }
 /* xorshift64* : three xor-shifts scramble the state, then a multiplication improves the
  * low-quality low bits; we return the best (top) 32 bits. Period 2^64 - 1. */
 uint32_t rnd32(void)
 {
-    rng_state ^= rng_state >> 12; rng_state ^= rng_state << 25; rng_state ^= rng_state >> 27;
+    rng_state ^= rng_state >> 12;
+    rng_state ^= rng_state << 25;
+    rng_state ^= rng_state >> 27;
     return (uint32_t)((rng_state * 0x2545F4914F6CDD1DULL) >> 32);
 }
 /* Uniform in (0,1), never exactly 0 or 1 (so log() below is safe): (r + 1) / (2^32 + 1). */
@@ -38,7 +43,8 @@ uint64_t fnv1a(const unsigned char *bytes, size_t length)
     uint64_t hash = 1469598103934665603ULL;
     for (size_t i = 0; i < length; i++)
     {
-        hash ^= bytes[i]; hash *= 1099511628211ULL;
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
     }
     return hash;
 }

@@ -28,47 +28,57 @@
 #include "sgpt.h"
 
 /* ------------------------------------------------------------------ per-unit activation functions */
-const char *ACT_NAMES[NUM_ACTIVATIONS] = { "gelu", "relu2", "tanh", "silu", "linear", "sigmoid" };
+const char *ACT_NAMES[NUM_ACTIVATIONS] = {"gelu", "relu2", "tanh", "silu", "linear", "sigmoid"};
 
 /* Apply activation number a to a scalar x. Unknown ids fall through to sigmoid (id 5). */
 real act_f(int activation, real x)
 {
     switch (activation)
     {
-    case 0: return (real)0.5 * x * (1 + tanh((real)0.7978845608028654 * (x + (real)0.044715 * x * x * x)));
-    case 1: return x > 0 ? x * x : 0;                                  /* squared ReLU */
-    case 2: return tanh(x);
-    case 3: return x / (1 + exp(-x));                                  /* SiLU / swish */
-    case 4: return x;                                                  /* linear */
-    default: return 1 / (1 + exp(-x));                                 /* sigmoid */
+    case 0:
+        return (real)0.5 * x * (1 + tanh((real)0.7978845608028654 * (x + (real)0.044715 * x * x * x)));
+    case 1:
+        return x > 0 ? x * x : 0; /* squared ReLU */
+    case 2:
+        return tanh(x);
+    case 3:
+        return x / (1 + exp(-x)); /* SiLU / swish */
+    case 4:
+        return x; /* linear */
+    default:
+        return 1 / (1 + exp(-x)); /* sigmoid */
     }
 }
 /* Derivative of activation a at (pre-activation) x. The GELU derivative is the product rule on
  * 0.5 x (1 + th): 0.5(1+th) + 0.5 x d(th)/dx, with d(th)/dx = (1 - th^2) k (1 + 3*0.044715 x^2).
  * SiLU: d/dx [x s] = s + x s (1 - s) = s (1 + x (1 - s)). */
 real act_d(int activation, real x)
-{                                     /* derivative wrt x */
+{ /* derivative wrt x */
     switch (activation)
     {
     case 0:
     {
         real tanh_term = tanh((real)0.7978845608028654 * (x + (real)0.044715 * x * x * x));
-        return (real)0.5 * (1 + tanh_term) + x * (real)0.5 * (1 - tanh_term * tanh_term) * (real)0.7978845608028654
-               * (1 + 3 * (real)0.044715 * x * x);
+        return (real)0.5 * (1 + tanh_term) + x * (real)0.5 * (1 - tanh_term * tanh_term) * (real)0.7978845608028654 * (1 + 3 * (real)0.044715 * x * x);
     }
-    case 1: return x > 0 ? 2 * x : 0;
+    case 1:
+        return x > 0 ? 2 * x : 0;
     case 2:
     {
-        real tanh_x = tanh(x); return 1 - tanh_x * tanh_x;
+        real tanh_x = tanh(x);
+        return 1 - tanh_x * tanh_x;
     }
     case 3:
     {
-        real sigmoid_x = 1 / (1 + exp(-x)); return sigmoid_x * (1 + x * (1 - sigmoid_x));
+        real sigmoid_x = 1 / (1 + exp(-x));
+        return sigmoid_x * (1 + x * (1 - sigmoid_x));
     }
-    case 4: return 1;
+    case 4:
+        return 1;
     default:
     {
-        real sigmoid_x = 1 / (1 + exp(-x)); return sigmoid_x * (1 - sigmoid_x);
+        real sigmoid_x = 1 / (1 + exp(-x));
+        return sigmoid_x * (1 - sigmoid_x);
     }
     }
 }

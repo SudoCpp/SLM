@@ -395,3 +395,6 @@ Only names changed. The compiled program is identical.
 - `mdb_load`: sh → shuffled, buf → buffer, bn → blob_size, got → unpacked_size, rc → status, hb → header_bytes, nn → name_size, en → error_size
 - `mdb_name`: nn → name_size
 
+## Later rename (per-node activations)
+
+- `Model.mixed` / `mixed_activations` → `activation_mode` (0 GELU, 1 mixed, 2 per node)

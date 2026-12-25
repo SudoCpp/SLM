@@ -422,3 +422,172 @@ Validation lines also show `bpb`: lower is better. Unlike loss, it can be compar
 
 ### Lessons that are too long
 `/teach` now refuses a lesson that does not fit in the model's context. Shorten the question or the answer.
+
+---------------------------------------------------------------------------------------------------
+
+## Part 10. Per-node activations (`--auto-act`)
+
+```bash
+# command line: every 200 steps, let each node of each layer pick its own function
+bin/stacked_gpt --data data/child_farm.txt --answer-only --stages 4 --steps 2000 --auto-act 200 --save models/auto.bin
+```
+
+```text
+# TUI
+/set autoact 200     turn it on for the next /train (0 = off)
+/train data/child_farm.txt
+/acts                how many nodes of each layer use each function
+```
+
+Start with a copy of your model and compare the `val` numbers with the same run without the option.
+
+Things to know:
+
+- It works on a new model (with or without `--mixed-act`) and on a loaded one.
+- Choices are saved in the model file, one byte per node. Older builds of the program cannot load such a model, so keep a copy of the original.
+- It only changes layers that are being trained, stops at 75% of a run, and does nothing during LoRA training.
+- If a run is shorter than the number of steps you give (plus that last quarter), no selection happens.
+- **It is not guaranteed to help.** In a small test (3 layers, width 32, 600 steps, on the project's own documents) validation loss was 3.583 with `--auto-act 200` and 3.587 with plain GELU: no real difference. Switching every 25 steps was worse (3.627). Always compare against a run without it.
+
+---------------------------------------------------------------------------------------------------
+
+## Part 11. Speed
+
+Rebuild and run `bin/stacked_gpt_selftest --selftest`. Nothing else changes, and existing models load as before.
+
+**Measured** on one CPU core (4 layers, width 128, context 256, batch 8, 20 steps): grouping made 64-bit training about 1.2 times faster and 32-bit about 1.4 times. Timings varied from run to run, and other computers will differ.
+
+More ways to go faster:
+
+- `-DUSE_FLOAT32=ON`: faster still, and half the memory. Models made with a 64-bit build will not load, so use it for a new model.
+- `-DUSE_BLAS=ON`: uses a library instead of these loops. Time it, because a basic BLAS can be slower.
+- `OMP_NUM_THREADS=4` or `8`: try both and time them.
+
+To compare two settings, time the same short command twice each:
+```bash
+time bin/stacked_gpt --data data/child_farm.txt --stages 4 --steps 20 --val-batches 0 --len 1
+```
+
+---------------------------------------------------------------------------------------------------
+
+## Part 12. Looking inside, better replies
+
+### Show your work (`--explain`, `/explain`)
+
+This runs the model once over your text and prints what happens inside. Nothing is trained or changed.
+
+```bash
+bin/stacked_gpt --load model.bin --explain "User: hi" --temp 0.8
+```
+```text
+/explain User: hi          (in the TUI)
+```
+
+| Section | What it shows | How to read it |
+|---|---|---|
+| 1. TOKENS | how your text was cut up | many tiny pieces mean the tokenizer has not seen this kind of text much |
+| 2. ATTENTION | which earlier tokens the last token looks at, per layer | `' hi'@2 24%` means 24% of its attention goes to the token at position 2 |
+| 3. GUESS AFTER EACH LAYER | what the model would say if it stopped there | watch the guess sharpen layer by layer |
+| 4. NEXT TOKEN | the top five, with scores and probabilities | the last column shows the effect of your temperature |
+
+Attention shows where the model looked, not why it answered. Treat it as a clue rather than an explanation.
+
+### Better replies: sampling controls
+
+The model produces a probability for every token. These options decide which ones may be picked. All are off unless you set them.
+
+| Command line | TUI | What it does | A starting value |
+|---|---|---|---|
+| `--top-k 20` | `/set topk 20` | only the 20 likeliest tokens can be picked | 20 to 50 |
+| `--top-p 0.9` | `/set topp 0.9` | only the likeliest tokens adding up to 90% | 0.9 |
+| `--repeat-penalty 1.2` | `/set repeat 1.2` | tokens already used in the reply become less likely | 1.1 to 1.3 |
+
+Example of top-k 2: with probabilities moo 72%, baa 21%, oink 6%, the 1%, only moo and baa remain and are rescaled to 77% and 23%.
+
+A strong repetition penalty can spoil text that should repeat, such as code, names or facts copied from a Facts line.
+
+```bash
+bin/stacked_gpt --load model.bin --talk --temp 0.7 --top-p 0.9 --repeat-penalty 1.2
+```
+
+### Faster prompt reading
+
+A prompt is now processed 32 tokens at a time (chunked prefill). The results are the same as one at a time. In a one-core test with a long prompt, a full run was about 1.5 times faster; writing the reply is about the same speed.
+
+### Optimizer state in the TUI
+
+`/set optstate 1` keeps the optimizer's memory between `/train` runs and writes `model.bin.opt` when you `/save`. Set it before training.
+
+### 32-bit self-test
+
+The gradient checks now ignore differences too small for 32-bit numbers to measure, so `--selftest` passes in a 32-bit build. The 64-bit self-test remains the stricter one.
+
+---------------------------------------------------------------------------------------------------
+
+## Part 13. Seeds, stop rules, preference training
+
+### Seeds (`--seed N`, `/seed N`)
+
+The seed sets the starting point of the random numbers: initial weights, which text goes into each batch, and sampled replies. The default is 1337.
+
+```bash
+bin/stacked_gpt --data data/mix.txt --seed 7 --stages 2 --steps 300 --save run7.bin
+```
+
+The same seed, settings, build and thread count repeat a run (timed runs with `--hours` can differ, because the number of steps depends on the machine's speed). To tell a real improvement from luck, run each setting with three seeds and compare all the results.
+
+### Stop rules (`--stop`, `--keep-blank-lines`, `/stop`)
+
+A chat reply normally ends at a blank line or at the next `User:`. For code with blank lines, end each reply in your training data with a marker:
+
+```text
+User: Write a C function that adds two integers.
+Assistant: int add(int a, int b) {
+
+    return a + b;
+}<end>
+```
+
+Training treats everything up to `<end>` as the reply, blank lines included. Then tell the program the same thing:
+
+```bash
+bin/stacked_gpt --load code.bin --talk --stop "<end>" --keep-blank-lines
+```
+
+In the TUI: `/stop add <end>`, `/stop blank off`, `/stop list`, `/stop clear`. `\n` and `\t` work in a stop string, and `User:` always ends a reply.
+
+### Preference training
+
+See `TRAINING_GUIDE.md` section 12, including the test results, before using it. In the TUI: `/prefer pairs.txt 100 data/mix.txt`.
+
+---------------------------------------------------------------------------------------------------
+
+## Part 14. Learning report
+
+### Learning report: charts and an attention heatmap
+
+`tools/learn_report.py` makes one HTML page from training logs and from what `--explain` sees. It opens in any browser, with no server or internet connection.
+
+```bash
+mkdir -p logs
+# 1. keep a log while training (tee shows it and saves it)
+bin/stacked_gpt --data data/mix.txt --answer-only --stages 2,3 --steps 200,200 --save m.bin | tee logs/run1.log
+# 2. save what the model does with one sentence
+bin/stacked_gpt --load m.bin --explain "User: hi" --explain-json logs/hi.json
+# 3. make the page
+python3 tools/learn_report.py logs/run1.log --explain logs/hi.json -o report.html
+```
+
+In the TUI, step 2 is `/explainsave logs/hi.json User: hi`.
+
+| On the page | Try asking |
+|---|---|
+| Loss, training and validation | Where do the two lines start to separate? |
+| Confidence | How sure is the model at the end? |
+| Learning rate and gradient size | What happens to the loss when a new stage starts? |
+| Attention heatmap (pick a layer and a head) | Do different heads look at different things? |
+| Guess after each layer | At which layer does the answer appear? |
+
+**To compare runs,** give several logs: `python3 tools/learn_report.py logs/run1.log logs/run2.log`. Train them with different `--seed` values to see how much of a difference is luck.
+
+The charts have one point per printed log line, so very short runs look coarse. The heatmap uses at most the newest 64 tokens.

@@ -68,18 +68,31 @@ size_t layout(Ptrs *ptrs, const Config *config, real *base)
 {
     size_t offset = 0, embed_dim = config->embed_dim;
     /* TAKE: assign the current offset to ptr (if base given), then advance by len reals */
-#define TAKE(ptr, len) do { if (base) (ptr) = base + offset; offset += (len); } while (0)
+#define TAKE(ptr, len)             \
+    do                             \
+    {                              \
+        if (base)                  \
+            (ptr) = base + offset; \
+        offset += (len);           \
+    } while (0)
     TAKE(ptrs->token_embedding, (size_t)config->vocab_size * embed_dim);
     for (int layer = 0; layer < config->num_layers; layer++)
     {
-        TAKE(ptrs->layers[layer].attn_norm_gain, embed_dim);       TAKE(ptrs->layers[layer].attn_norm_bias, embed_dim);
-        TAKE(ptrs->layers[layer].qkv_weight, 3 * embed_dim * embed_dim); TAKE(ptrs->layers[layer].qkv_bias, 3 * embed_dim);
-        TAKE(ptrs->layers[layer].attn_proj_weight, embed_dim * embed_dim);    TAKE(ptrs->layers[layer].attn_proj_bias, embed_dim);
-        TAKE(ptrs->layers[layer].mlp_norm_gain, embed_dim);       TAKE(ptrs->layers[layer].mlp_norm_bias, embed_dim);
-        TAKE(ptrs->layers[layer].mlp_up_weight, 4 * embed_dim * embed_dim); TAKE(ptrs->layers[layer].mlp_up_bias, 4 * embed_dim);
-        TAKE(ptrs->layers[layer].mlp_down_weight, 4 * embed_dim * embed_dim); TAKE(ptrs->layers[layer].mlp_down_bias, embed_dim);
+        TAKE(ptrs->layers[layer].attn_norm_gain, embed_dim);
+        TAKE(ptrs->layers[layer].attn_norm_bias, embed_dim);
+        TAKE(ptrs->layers[layer].qkv_weight, 3 * embed_dim * embed_dim);
+        TAKE(ptrs->layers[layer].qkv_bias, 3 * embed_dim);
+        TAKE(ptrs->layers[layer].attn_proj_weight, embed_dim * embed_dim);
+        TAKE(ptrs->layers[layer].attn_proj_bias, embed_dim);
+        TAKE(ptrs->layers[layer].mlp_norm_gain, embed_dim);
+        TAKE(ptrs->layers[layer].mlp_norm_bias, embed_dim);
+        TAKE(ptrs->layers[layer].mlp_up_weight, 4 * embed_dim * embed_dim);
+        TAKE(ptrs->layers[layer].mlp_up_bias, 4 * embed_dim);
+        TAKE(ptrs->layers[layer].mlp_down_weight, 4 * embed_dim * embed_dim);
+        TAKE(ptrs->layers[layer].mlp_down_bias, embed_dim);
     }
-    TAKE(ptrs->final_norm_gain, embed_dim); TAKE(ptrs->final_norm_bias, embed_dim);
+    TAKE(ptrs->final_norm_gain, embed_dim);
+    TAKE(ptrs->final_norm_bias, embed_dim);
 #undef TAKE
     return offset;
 }
@@ -87,18 +100,20 @@ size_t layout(Ptrs *ptrs, const Config *config, real *base)
  * Equals the span from attn_norm_gain to mlp_down_bias in layout(); used to copy whole layers at once. */
 size_t layer_size(const Config *config)
 {
-    size_t embed_dim = config->embed_dim; return 12 * embed_dim * embed_dim + 13 * embed_dim;
+    size_t embed_dim = config->embed_dim;
+    return 12 * embed_dim * embed_dim + 13 * embed_dim;
 }
-
 
 /* p[i] = N(0, sd^2) random numbers. */
 void fill_normal(real *values, size_t count, double std_dev)
 {
-    for (size_t i = 0; i < count; i++) values[i] = (real)(std_dev * rnd_normal());
+    for (size_t i = 0; i < count; i++)
+        values[i] = (real)(std_dev * rnd_normal());
 }
 static void fill_const(real *values, size_t count, double value)
 {
-    for (size_t i = 0; i < count; i++) values[i] = (real)value;
+    for (size_t i = 0; i < count; i++)
+        values[i] = (real)value;
 }
 
 /* Allocate a model for config c with all tensors initialized as described in the header:
@@ -107,17 +122,27 @@ static void fill_const(real *values, size_t count, double value)
  * tokenizer (byte level) that the caller may fill in. grads / m / v start at zero. */
 void model_init(Model *model, const Config *config, double std_dev)
 {
-    model->config = *config; model->lora = NULL; model->mixed_activations = 0; model->optimizer = 0; model->ablate_layer = -1; model->ablate_unit = 0; model->activation_ids = calloc((size_t)4 * config->embed_dim, 1);
+    model->config = *config;
+    model->lora = NULL;
+    model->activation_mode = 0;
+    model->optimizer = 0;
+    model->ablate_layer = -1;
+    model->ablate_unit = 0;
+    model->activation_ids = calloc((size_t)config->num_layers * 4 * config->embed_dim, 1);
     memset(&model->tokenizer, 0, sizeof model->tokenizer);
     model->param_count = layout(&model->weights, config, NULL);
-    model->params = calloc(model->param_count, sizeof(real)); model->grads = calloc(model->param_count, sizeof(real));
-    model->adam_mean = calloc(model->param_count, sizeof(real));      model->adam_variance = calloc(model->param_count, sizeof(real));
-    layout(&model->weights, config, model->params); layout(&model->weight_grads, config, model->grads);       /* same offsets, different base arrays */
+    model->params = calloc(model->param_count, sizeof(real));
+    model->grads = calloc(model->param_count, sizeof(real));
+    model->adam_mean = calloc(model->param_count, sizeof(real));
+    model->adam_variance = calloc(model->param_count, sizeof(real));
+    layout(&model->weights, config, model->params);
+    layout(&model->weight_grads, config, model->grads); /* same offsets, different base arrays */
     size_t embed_dim = config->embed_dim;
     fill_normal(model->weights.token_embedding, (size_t)config->vocab_size * embed_dim, std_dev);
     for (int layer = 0; layer < config->num_layers; layer++)
     {
-        fill_const(model->weights.layers[layer].attn_norm_gain, embed_dim, 1); fill_const(model->weights.layers[layer].mlp_norm_gain, embed_dim, 1);
+        fill_const(model->weights.layers[layer].attn_norm_gain, embed_dim, 1);
+        fill_const(model->weights.layers[layer].mlp_norm_gain, embed_dim, 1);
         fill_normal(model->weights.layers[layer].qkv_weight, 3 * embed_dim * embed_dim, std_dev);
         fill_normal(model->weights.layers[layer].mlp_up_weight, 4 * embed_dim * embed_dim, std_dev);
         /* attn_proj_weight, mlp_down_weight, and all biases stay 0: every block starts as the identity function */
@@ -126,19 +151,24 @@ void model_init(Model *model, const Config *config, double std_dev)
     /* RoPE: each head's vector is seen as hs/2 pairs; pair i is rotated by angle pos * theta_i
      * with theta_i = base^(-2i/hs): fast rotation for early pairs, slow for later ones.
      * Tables hold cos and sin for every position t < T and pair i, laid out [T][hs/2]. */
-    int head_size = config->embed_dim / config->num_heads, half_head = head_size / 2;                         /* rotary tables: angle = pos * base^(-2i/hs) */
-    model->rope_cos = malloc(((size_t)config->seq_len * half_head + 1) * sizeof(real)); model->rope_sin = malloc(((size_t)config->seq_len * half_head + 1) * sizeof(real));
-    for (int position = 0; position < config->seq_len; position++) for (int pair = 0; pair < half_head; pair++)
-    {
-        double angle = position * pow(ROPE_BASE, -2.0 * pair / head_size);
-        model->rope_cos[(size_t)position * half_head + pair] = (real)cos(angle); model->rope_sin[(size_t)position * half_head + pair] = (real)sin(angle);
-    }
+    int head_size = config->embed_dim / config->num_heads, half_head = head_size / 2; /* rotary tables: angle = pos * base^(-2i/hs) */
+    model->rope_cos = malloc(((size_t)config->seq_len * half_head + 1) * sizeof(real));
+    model->rope_sin = malloc(((size_t)config->seq_len * half_head + 1) * sizeof(real));
+    for (int position = 0; position < config->seq_len; position++)
+        for (int pair = 0; pair < half_head; pair++)
+        {
+            double angle = position * pow(ROPE_BASE, -2.0 * pair / head_size);
+            model->rope_cos[(size_t)position * half_head + pair] = (real)cos(angle);
+            model->rope_sin[(size_t)position * half_head + pair] = (real)sin(angle);
+        }
 }
 
 /* Choose the hidden-unit activations: mixed = 1 -> unit j uses function j % NUM_ACTIVATIONS, so each
  * group of NUM_ACTIVATIONS neighbouring units covers all function types; mixed = 0 -> all GELU (id 0). */
 void set_act_mode(Model *model, int mixed)
 {
-    model->mixed_activations = mixed;
-    for (int unit = 0; unit < 4 * model->config.embed_dim; unit++) model->activation_ids[unit] = mixed ? (unsigned char)(unit % NUM_ACTIVATIONS) : 0;
+    model->activation_mode = mixed;
+    size_t hidden_dim = (size_t)4 * model->config.embed_dim;
+    for (size_t node = 0; node < model->config.num_layers * hidden_dim; node++)
+        model->activation_ids[node] = mixed == ACT_MODE_MIXED ? (unsigned char)(node % hidden_dim % NUM_ACTIVATIONS) : 0;
 }

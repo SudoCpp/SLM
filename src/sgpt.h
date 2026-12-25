@@ -30,32 +30,32 @@
 #include <sqlite3.h>
 #include <zstd.h>
 #endif
-#include <tgmath.h>   /* type-generic sqrt/exp/tanh, so the same code builds as float or double */
+#include <tgmath.h> /* type-generic sqrt/exp/tanh, so the same code builds as float or double */
 
 #ifdef HAVE_DB
 #define DB_ON 1
 #else
 #define DB_ON 0
-typedef void sqlite3;   /* placeholder type so the signatures below still compile */
+typedef void sqlite3; /* placeholder type so the signatures below still compile */
 #endif
 
 /* ---- constants and the real type ---- */
-# ifdef USE_FLOAT32  /* Force FP32: no floating-point conversions during training */
+#ifdef USE_FLOAT32 /* Force FP32: no floating-point conversions during training */
 typedef float real;
-# else /* Training in FP32 by default (no double) */
+#else /* Training in FP32 by default (no double) */
 typedef double real;
-# endif
+#endif
 
-#ifndef MAX_LAYERS          /* most layers a model can have; CMake sets it with -DMAX_LAYERS=N */
+#ifndef MAX_LAYERS /* most layers a model can have; CMake sets it with -DMAX_LAYERS=N */
 #define MAX_LAYERS 256
 #endif
 #define MAX_SEQ_LEN 4096
 #define MAX_VOCAB 65536
-#define NUM_ACTIVATIONS 6        /* number of per-unit activation types */
+#define NUM_ACTIVATIONS 6 /* number of per-unit activation types */
 #define PI_ 3.14159265358979323846
 #define ROPE_BASE 10000.0
-#define MAX_CHUNK 128             /* longest pre-token chunk, in bytes */
-#define BPE_SAMPLE (4u << 20)    /* the tokenizer is trained on at most this many bytes of text */
+#define MAX_CHUNK 128         /* longest pre-token chunk, in bytes */
+#define BPE_SAMPLE (4u << 20) /* the tokenizer is trained on at most this many bytes of text */
 
 /* ---- types ---- */
 
@@ -66,10 +66,13 @@ typedef double real;
  * is present, which is why a fast (a,b) -> rank lookup (hk/hv) is kept. */
 typedef struct
 {
-    int num_merges;                                  /* number of learned merges */
-    int *merge_left, *merge_right;                            /* the two parent tokens of merge m */
-    unsigned char **token_bytes; int *token_length;          /* byte string of every token (256 + nm entries), used to decode */
-    uint64_t *pair_keys; int *pair_ranks; size_t pair_table_size;      /* (a,b) -> merge rank, open addressing hash table of capacity hcap */
+    int num_merges;                /* number of learned merges */
+    int *merge_left, *merge_right; /* the two parent tokens of merge m */
+    unsigned char **token_bytes;
+    int *token_length; /* byte string of every token (256 + nm entries), used to decode */
+    uint64_t *pair_keys;
+    int *pair_ranks;
+    size_t pair_table_size; /* (a,b) -> merge rank, open addressing hash table of capacity hcap */
 } Tokenizer;
 
 /* Config: the hyper-parameters that fix the shape of every tensor.
@@ -119,16 +122,27 @@ typedef struct
  *   m, v     AdamW first and second moment estimates, one per parameter
  *   P, G     named pointers into params and grads (same layout)
  * The rest is described per field. */
-typedef struct Lora Lora;                      /* LoRA adapter state, private to lora.c */
+/* how the activation functions of the hidden nodes are chosen */
+#define ROWS_PER_PASS 4        /* rows the matrix multiplies handle together; the loops are written out for exactly 4 */
+#define PREFILL_CHUNK 32       /* prompt tokens processed together when reading a prompt (kv_prefill) */
+#define FLOAT_NOISE_FLOOR 3e-4 /* 32-bit builds: gradient differences below this are rounding noise in the self-test */
+#define ACT_MODE_GELU 0        /* every node is GELU */
+#define ACT_MODE_MIXED 1       /* node j uses activation j % NUM_ACTIVATIONS, the same in every layer */
+#define ACT_MODE_PER_NODE 2    /* every node of every layer has its own, stored in the model file (auto_act.c) */
+typedef struct Lora Lora;      /* LoRA adapter state, private to lora.c */
 typedef struct
 {
-    Config config; size_t param_count; real *params, *grads, *adam_mean, *adam_variance; Ptrs weights, weight_grads;
-    Lora *lora;             /* NULL = off; else params hold W0 + B*A for the big matrices and only A, B train (lora.c) */
-    int mixed_activations;              /* 1 = hidden unit j uses activation j % NUM_ACTIVATIONS, 0 = every unit is GELU */
-    int optimizer;              /* optimizer for the 2-D weight matrices: 0 = AdamW, 1 = Muon (chosen when the model is created, saved in the file) */
-    unsigned char *activation_ids;     /* activation id per hidden unit (4*C entries), shared by all layers */
-    int ablate_layer, ablate_unit;       /* analysis hook: silence hidden unit ablate_unit of layer ablate_layer (ablate_layer = -1: off) */
-    real *rope_cos, *rope_sin;      /* RoPE tables, [T][head_size/2]: cos and sin of position * base^(-2i/head_size) */
+    Config config;
+    size_t param_count;
+    real *params, *grads, *adam_mean, *adam_variance;
+    Ptrs weights, weight_grads;
+    long adam_steps;               /* optimizer steps behind adam_mean / adam_variance (0 = none yet); used by --opt-state */
+    Lora *lora;                    /* NULL = off; else params hold W0 + B*A for the big matrices and only A, B train (lora.c) */
+    int activation_mode;           /* ACT_MODE_GELU, ACT_MODE_MIXED or ACT_MODE_PER_NODE (below) */
+    int optimizer;                 /* optimizer for the 2-D weight matrices: 0 = AdamW, 1 = Muon (chosen when the model is created, saved in the file) */
+    unsigned char *activation_ids; /* activation id of every node: [layer * 4*C + unit], see auto_act.c */
+    int ablate_layer, ablate_unit; /* analysis hook: silence hidden unit ablate_unit of layer ablate_layer (ablate_layer = -1: off) */
+    real *rope_cos, *rope_sin;     /* RoPE tables, [T][head_size/2]: cos and sin of position * base^(-2i/head_size) */
     Tokenizer tokenizer;
 } Model;
 
@@ -139,7 +153,7 @@ typedef struct
 typedef struct
 {
     int window, stride, sink_count, max_keys;
-} Sparse;     /* km = most keys any one query can have */
+} Sparse; /* km = most keys any one query can have */
 
 /* LayerActs: every intermediate tensor of ONE block that backward needs again.
  * N = B*T rows (batch * sequence); shapes are [N][...]:
@@ -178,14 +192,19 @@ typedef struct
  *   blocks, nb every malloc'd block, so acts_free can release them */
 typedef struct
 {
-    int batch_size, seq_len, active_layers, first_trained_layer, max_keys; size_t bytes;
+    int batch_size, seq_len, active_layers, first_trained_layer, max_keys;
+    size_t bytes;
     real *embedded, *last_block_out, *final_norm_out, *final_norm_mean, *final_norm_inv_std, *logits, *probs;
     real *grad_residual, *grad_final_norm, *grad_mlp_activated, *grad_mlp_hidden, *grad_mlp_norm, *grad_attn_mix, *grad_qkv, *grad_attn_norm;
     LayerActs scratch, trained_layer[MAX_LAYERS], *layer[MAX_LAYERS];
-    void *blocks[16 * MAX_LAYERS + 64]; int num_blocks;   /* 15 allocations per layer plus the network-level ones */
+    void *blocks[16 * MAX_LAYERS + 64];
+    int num_blocks; /* 15 allocations per layer plus the network-level ones */
     /* self-distillation (distill.c): when teacher_probs is set, backward() also pulls the student's probabilities toward the teacher's
      * teacher_probs [B*T][V] with weight lam, on rows >= distill_first_row (the rows below are a "lesson" that must be allowed to differ). */
-    const real *teacher_probs; real distill_weight; int distill_first_row;
+    const real *teacher_probs;
+    real distill_weight;
+    int distill_first_row;
+    double *swap_scores; /* non-NULL only during an activation selection pass: [layer][node][activation][2] */
 } Acts;
 
 /* Range: a contiguous slice [off, off+len) of the flat parameter array; the optimizer
@@ -195,9 +214,9 @@ typedef struct
 {
     size_t offset, length;
     real lr_multiplier;
-    int rows, cols;      /* rows > 0: this slice is a rows x cols weight matrix updated by Muon; 0: updated by AdamW */
+    int rows, cols; /* rows > 0: this slice is a rows x cols weight matrix updated by Muon; 0: updated by AdamW */
 } Range;
-#define MAX_RANGES (9 * MAX_LAYERS + 4)   /* most ranges trainable_ranges can return: 9 per layer (Muon splits a layer) + token_embedding + final LN */
+#define MAX_RANGES (9 * MAX_LAYERS + 4) /* most ranges trainable_ranges can return: 9 per layer (Muon splits a layer) + token_embedding + final LN */
 
 /* Training options shared by the command line and the TUI (one global, `train_options`, defined in train.c).
  *   layer_decay  Layer-wise learning rates. Layer l (of `depth` active layers) is trained with
@@ -215,17 +234,20 @@ typedef struct
 typedef struct
 {
     double layer_decay;
-    int ckpt_every; const char *ckpt_path;
-    double val_frac; int val_batches;
+    int ckpt_every;
+    const char *ckpt_path;
+    double val_frac;
+    int val_batches;
     int mask_answers;
-    double seconds;      /* > 0: train for this many seconds instead of a number of steps (set by /train "file" HOURS) */
-    int reverse_roles;   /* CHILDES transcripts: 0 = adult is User, child is Assistant; 1 = child is User, adult is Assistant */
-    double start_frac;   /* 0..<1: begin the cosine learning-rate decay this far along (0 = at the top). Resume a stopped run without
-                          * going back to the full rate: the log prints "sched X%", use start_frac = X/100. */
-    double distill;      /* > 0: self-distillation weight lambda (distill.c): stay close to the model as it was when training began (0 = off) */
-    double curr_ramp;    /* curriculum (data.c): fraction of the run over which the tiers are introduced, 0 = default 0.6 */
-    int opt_state;       /* --opt-state: write "<model>.opt" (AdamW averages) with every checkpoint and at the end of a run */
-    const char *opt_load;/* model file whose .opt to restore at the start of the first run (NULL = none) */
+    double seconds;       /* > 0: train for this many seconds instead of a number of steps (set by /train "file" HOURS) */
+    int reverse_roles;    /* CHILDES transcripts: 0 = adult is User, child is Assistant; 1 = child is User, adult is Assistant */
+    double start_frac;    /* 0..<1: begin the cosine learning-rate decay this far along (0 = at the top). Resume a stopped run without
+                           * going back to the full rate: the log prints "sched X%", use start_frac = X/100. */
+    double distill;       /* > 0: self-distillation weight lambda (distill.c): stay close to the model as it was when training began (0 = off) */
+    double curr_ramp;     /* curriculum (data.c): fraction of the run over which the tiers are introduced, 0 = default 0.6 */
+    int opt_state;        /* --opt-state: write "<model>.opt" (AdamW averages) with every checkpoint and at the end of a run */
+    const char *opt_load; /* model file whose .opt to restore at the start of the first run (NULL = none) */
+    int auto_act_every;   /* --auto-act N: every N training steps, re-pick activation functions node by node (0 = off) */
 } TrainOpts;
 extern TrainOpts train_options;
 
@@ -233,21 +255,23 @@ extern TrainOpts train_options;
  * stored so each new token costs one position of work instead of recomputing the whole prefix. */
 typedef struct
 {
-    int capacity, count;                 /* capacity (= the context length) and number of cached positions */
-    real *keys, *values;              /* [layer][T][C]; k is stored AFTER the rotary rotation */
-    int *tokens;                 /* the tokens in the cache (needed to rebuild it when it is full) */
-    int *key_indices;                 /* scratch list of the key positions a query may attend to (sparse attention) */
-    real *residual, *norm_out, *qkv, *attn_out, *mlp_hidden, *mlp_activated, *attn_scores, *logits;   /* single-position scratch: residual, layernorm out, qkv, attn out, MLP pre/post activation, scores, logits */
+    int capacity, count;                                                                            /* capacity (= the context length) and number of cached positions */
+    real *keys, *values;                                                                            /* [layer][T][C]; k is stored AFTER the rotary rotation */
+    int *tokens;                                                                                    /* the tokens in the cache (needed to rebuild it when it is full) */
+    int *key_indices;                                                                               /* scratch list of the key positions a query may attend to (sparse attention) */
+    real *residual, *norm_out, *qkv, *attn_out, *mlp_hidden, *mlp_activated, *attn_scores, *logits; /* single-position scratch: residual, layernorm out, qkv, attn out, MLP pre/post activation, scores, logits */
 } KVCache;
 
 /* ---- globals (defined in data.c / train.c / activations.c) ---- */
-extern unsigned char *text_bytes; extern size_t text_length;   /* text as bytes */
-extern int *token_ids; extern size_t token_count;             /* text as token ids (training data; get_batch samples windows from it) */
-extern size_t val_token_count;                                 /* the last val_token_count tokens are held out for validation (data_split) */
-extern unsigned char *answer_mask;                        /* per token: 1 = part of an assistant reply (answer-only loss), or NULL */
-extern volatile sig_atomic_t g_stop;                /* set by Ctrl-C in the TUI; train_steps polls it and stops early */
-extern const char *ACT_NAMES[NUM_ACTIVATIONS];                 /* printable names of the NUM_ACTIVATIONS activation functions */
-extern uint64_t rng_state;                          /* state of the random generator in rng.c (seed it for reproducibility) */
+extern unsigned char *text_bytes;
+extern size_t text_length; /* text as bytes */
+extern int *token_ids;
+extern size_t token_count;                     /* text as token ids (training data; get_batch samples windows from it) */
+extern size_t val_token_count;                 /* the last val_token_count tokens are held out for validation (data_split) */
+extern unsigned char *answer_mask;             /* per token: 1 = part of an assistant reply (answer-only loss), or NULL */
+extern volatile sig_atomic_t g_stop;           /* set by Ctrl-C in the TUI; train_steps polls it and stops early */
+extern const char *ACT_NAMES[NUM_ACTIVATIONS]; /* printable names of the NUM_ACTIVATIONS activation functions */
+extern uint64_t rng_state;                     /* state of the random generator in rng.c (seed it for reproducibility) */
 
 /* ---- function prototypes, grouped by the file that defines them ---- */
 /* rng.c */
@@ -267,6 +291,37 @@ size_t layout(Ptrs *ptrs, const Config *config, real *base);
 size_t layer_size(const Config *config);
 void fill_normal(real *values, size_t count, double std_dev);
 void model_init(Model *model, const Config *config, double std_dev);
+void act_score_swaps(double *scores, const real *mlp_hidden, const real *grad_activated, int num_positions, int hidden_dim, const unsigned char *activation_ids);
+int auto_act_pass(Model *model, Acts *acts, const int *inputs, const int *targets, int num_batches, double *loss_before, double *loss_after);
+const char *act_mode_name(const Model *model);
+void act_print_summary(const Model *model, int num_layers);
+int auto_act_selftest(void);
+/* how generation picks the next token (--top-k, --top-p, --repeat-penalty, --repeat-last) */
+typedef struct
+{
+    int top_k;             /* only the k most likely tokens can be picked (0 = no limit) */
+    double top_p;          /* only the most likely tokens adding up to this probability (1 = no limit) */
+    double repeat_penalty; /* above 1: tokens already in this reply become less likely (1 = off) */
+    int repeat_last;       /* how many recent reply tokens the penalty looks at */
+} SampleOptions;
+extern SampleOptions sample_options;
+void kv_prefill(const Model *model, KVCache *cache, const int *tokens, int count);
+void explain_text(Model *model, const char *text, double temperature);
+int explain_write_json(Model *model, const char *text, const char *path);
+void opt_state_save(const Model *model, const char *model_path, long step);
+#define MAX_STOPS 8
+/* stop rules: where a reply ends (--stop TEXT, --keep-blank-lines; TUI /stop) */
+typedef struct
+{
+    int count; /* extra stop strings */
+    char text[MAX_STOPS][65];
+    int keep_blank_lines; /* 1 = a blank line does not end a reply */
+} StopRules;
+extern StopRules stop_rules;
+int stop_rules_add(const char *text);      /* \n and \t are understood; returns 0 if it cannot be added */
+void seed_random(unsigned long long seed); /* --seed N */
+int preference_train(Model *model, const char *pairs_path, const char *anchor_path, int steps, double learning_rate, double beta);
+int preference_selftest(void);
 void set_act_mode(Model *model, int mixed);
 
 /* sparse_attention.c */
@@ -306,7 +361,8 @@ void backward(Model *model, Acts *acts, const int *tokens, const int *targets, i
 int trainable_ranges(Model *model, int first_trained, int active_layers, int train_embedding, Range *ranges);
 void data_split(int seq_len);
 void get_val_batch(int *inputs, int *targets, int batch_size, int seq_len, int batch_num);
-extern double opt_gnorm, opt_gmax; extern long opt_clipped, opt_steps;   /* gradient-norm measurements (optimizer.c) */
+extern double opt_gnorm, opt_gmax;
+extern long opt_clipped, opt_steps; /* gradient-norm measurements (optimizer.c) */
 void adamw_step(Model *model, const Range *ranges, int num_ranges, real lr, int step, real weight_decay, real max_norm);
 void muon_orthogonalize(real *grad, int rows, int cols);
 

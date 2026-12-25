@@ -34,6 +34,9 @@
  * trained layer pattern.) Weights only; the Adam state restarts in train_steps. */
 void grow_copy(Model *model, int old_layers, int new_layers)
 {
-    size_t layer_params = layer_size(&model->config);
-    for (int layer = old_layers; layer < new_layers; layer++) memcpy(model->weights.layers[layer].attn_norm_gain, model->weights.layers[layer - old_layers].attn_norm_gain, layer_params * sizeof(real));
+    size_t layer_params = layer_size(&model->config), hidden_dim = (size_t)4 * model->config.embed_dim;
+    for (int layer = old_layers; layer < new_layers; layer++) /* a copied layer also copies its activation choices */
+        memcpy(model->activation_ids + layer * hidden_dim, model->activation_ids + (layer - old_layers) * hidden_dim, hidden_dim);
+    for (int layer = old_layers; layer < new_layers; layer++)
+        memcpy(model->weights.layers[layer].attn_norm_gain, model->weights.layers[layer - old_layers].attn_norm_gain, layer_params * sizeof(real));
 }
